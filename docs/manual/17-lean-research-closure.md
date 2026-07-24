@@ -69,13 +69,13 @@ python3 ./.trellis/scripts/task.py archive "$TASK" --no-commit
 
 ## 计划锚点与方案漂移
 
-每次 `validate`（校验）成功都会在 `task.json`（任务状态）生成 `plan_anchor`（计划锚点）。它固定当时的 intent（目标）、范围、完成定义、工作包结果与验收、证据要求、研究路线、关键约束，以及 `prd.md`（需求文档）、`design.md`（设计方案）、`implement.md`（实施计划）和当前决策记录的文件哈希。完整锚点还随 `plan_validated`（计划已校验）事件追加保存，因此重新校验不会抹掉旧方案。它不是第二份当前状态；当前状态仍以 `task.json` 为准，锚点只是“哪一版方案得到批准”的基线。
+每次 `validate`（校验）成功都会在 `task.json`（任务状态）生成 `plan_anchor`（计划锚点）。它固定当时的 intent（目标）、范围、完成定义、工作包结果与验收、证据要求、研究路线、关键约束，以及 `prd.md`（需求文档）、`design.md`（设计方案）、`implement.md`（实施计划）中方案契约部分和当前决策记录的哈希。`Notes`（说明）、`Progress`（进度）、`Experiment Log`（实验记录）等专门章节用于追加执行记录，不会改变锚点；其他方案正文仍受保护。完整锚点还随 `plan_validated`（计划已校验）事件追加保存，因此重新校验不会抹掉旧方案。它不是第二份当前状态；当前状态仍以 `task.json` 为准，锚点只是“哪一版方案得到批准”的基线。
 
 已有的 Hermes 任务若已在 ready、running、review 或 blocked 阶段但没有锚点，首次生命周期续接会生成一次 `legacy_migration`（旧任务迁移）锚点并记录事件；原版非 Hermes 任务不受影响。
 
 在 ready、running 或 review 阶段，如果这些内容被直接改动，生命周期协调会写入 `plan_drift_detected`（计划漂移已发现）事件并进入 `blocked`（阻塞）。`package-check`（工作包检查）、`package-done`（工作包处置）、正式 agent 派发、`audit`（审计）、`close`（关闭）都会拒绝继续。这样“当前报错所以换一个方案”的判断不会悄悄替换原计划。
 
-遇到困难时先在原计划内复现和定位；有限 repair（修复）仍只处理审计缺口。需要改变目标、完成定义、工作包 outcome（结果）、`done_when`（完成条件）、证据要求、范围、研究协议或方案文档时，使用 `amend`（计划变更）。方案文件先修改，再用 `amend --field plan_documents --value current`（接受当前方案文件）确认这一版。已经校验的验收、研究协议和方案文件变化必须同时提供人工批准与 `decision_ref`（决策记录引用）；记录必须有 `Decision`（决定）、`Rationale`（理由）、`Evidence`（证据）、`Original Commitment`（原承诺）、`Failure Evidence`（失败证据）、`Failed Attempts`（已尝试路径）、`Alternatives`（备选方案）和 `Failure Conditions`（失效条件）。完成变更后任务回到 planning，再次 `validate` 才会生成新锚点。
+遇到困难时先在原计划内复现和定位；有限 repair（修复）仍只处理审计缺口。需要改变目标、完成定义、工作包 outcome（结果）、`done_when`（完成条件）、证据要求、范围、研究协议或方案正文时，使用 `amend`（计划变更）。方案文件先修改，再用 `amend --field plan_documents --value current`（接受当前方案文件）确认这一版。已经校验的验收、研究协议和方案文件变化必须同时提供人工批准与 `decision_ref`（决策记录引用）；记录必须有 `Decision`（决定）、`Rationale`（理由）、`Evidence`（证据）、`Original Commitment`（原承诺）、`Failure Evidence`（失败证据）、`Failed Attempts`（已尝试路径）、`Alternatives`（备选方案）和 `Failure Conditions`（失效条件）。完成变更后任务回到 planning，再次 `validate` 才会生成新锚点。
 
 模型架构、新假设、数据、切分、预处理、指标、基线或主张范围变化属于探索性研究；其中模型架构变化必须创建独立探索任务，不会覆盖旧任务结果。旧任务应明确保留为完成、延期、阻塞或失败，而不是把新路线写成原方案已经完成。
 

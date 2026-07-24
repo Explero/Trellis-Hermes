@@ -1884,6 +1884,20 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
     task.hermes_phase = "closed";
     task.status = "completed";
     fs.writeFileSync(taskPath, `${JSON.stringify(task)}\n`, "utf-8");
+    const eventPath = path.join(
+      repoRoot,
+      ".trellis",
+      "tasks",
+      taskName,
+      "hermes",
+      "task-events.jsonl",
+    );
+    fs.mkdirSync(path.dirname(eventPath), { recursive: true });
+    fs.appendFileSync(
+      eventPath,
+      `${JSON.stringify({ event_type: "task_closed", new_state: "closed" })}\n`,
+      "utf-8",
+    );
   }
 
   it("blocks Stop when an active task has no Hermes worker records", () => {

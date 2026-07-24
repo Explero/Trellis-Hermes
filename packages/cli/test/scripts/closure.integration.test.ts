@@ -537,16 +537,45 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
   });
 
   it("blocks direct changes to validated plan documents", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Original scope.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
     expect(plan(root, ["Artifact exists"]).status).toBe(0);
     expect(run(root, "validate").status).toBe(0);
     expect(run(root, "package-start").status).toBe(0);
-    fs.appendFileSync(path.join(taskDir, "prd.md"), "\nUnapproved scope change.\n");
+    fs.writeFileSync(
+      prdPath,
+      fs.readFileSync(prdPath, "utf-8").replace("- Original scope.", "- Unapproved scope change."),
+      "utf-8",
+    );
 
     const result = run(root, "package-check");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("plan anchor drift detected");
     expect(result.stderr).toContain("plan_documents");
     expect(readTask(taskDir).hermes_phase).toBe("blocked");
+  });
+
+  it("allows execution notes without changing the plan anchor", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Fixed scope.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    fs.appendFileSync(
+      prdPath,
+      "\n### Bounded run\n\nObserved during execution: the first bounded run completed.\n",
+    );
+
+    const result = run(root, "package-check");
+    expect(result.status, result.stderr).toBe(0);
   });
 
   it("blocks direct changes to the validated research contract", () => {
@@ -583,10 +612,20 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
   });
 
   it("records an approved plan-document amendment and preserves anchor history", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Original acceptance.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
     expect(plan(root, ["Artifact exists"]).status).toBe(0);
     expect(run(root, "validate").status).toBe(0);
     const before = readTask(taskDir) as TestTask & { plan_anchor: { hash: string } };
-    fs.appendFileSync(path.join(taskDir, "prd.md"), "\nApproved acceptance clarification.\n");
+    fs.writeFileSync(
+      prdPath,
+      fs.readFileSync(prdPath, "utf-8").replace("- Original acceptance.", "- Approved acceptance clarification."),
+      "utf-8",
+    );
     const decisionRef = writeDecisionRecord(taskDir, "document-amendment.md");
 
     const denied = run(
@@ -1434,6 +1473,26 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       "utf-8",
     );
     expect(archivedEvents).toContain('"event_type":"task_archived"');
+  });
+
+  it("restores a task when its archive event cannot be recorded", () => {
+    expect(plan(root, ["Lean result verified"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    completeCurrent(root, "archive-event-failure");
+    expect(run(root, "close").status).toBe(0);
+    fs.chmodSync(path.join(taskDir, "hermes"), 0o500);
+
+    const archive = runTask(root, "archive", "demo", "--no-commit");
+    fs.chmodSync(path.join(taskDir, "hermes"), 0o700);
+    expect(archive.status).toBe(1);
+    expect(archive.stderr).toContain("task was restored to its active location");
+    expect(fs.existsSync(taskDir)).toBe(true);
+    const archiveMonth = new Date().toISOString().slice(0, 7);
+    expect(
+      fs.existsSync(
+        path.join(root, ".trellis", "tasks", "archive", archiveMonth, "demo"),
+      ),
+    ).toBe(false);
   });
 
   it("refuses archive when a closed task no longer matches its plan anchor", () => {

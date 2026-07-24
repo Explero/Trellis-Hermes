@@ -128,7 +128,7 @@ python3 ./.trellis/scripts/hermes/dispatch.py run --task <task> --job-id <job> -
 
 Hermes 正式角色只保留 planner、researcher、coder、runner、reviewer；Profile 只表示角色内的当前工作模式。Agent Context Firewall 只正式支持 Claude Code 和 Codex：派发文件绑定 `hermes_revision`、当前 package 和最多 3 个引用；Claude Agent 只接收 `job_id`，Codex 使用同一派发和结果文件。原版 `trellis-implement` / `trellis-check` / `trellis-research` 继续使用原有兼容路径。
 
-阶段推进：planning 先 plan/validate；validate 会冻结当前目标、验收、研究协议和任务方案文档哈希为 plan anchor（计划锚点），并把完整锚点追加到事件历史；ready 显示下一动作；running 只执行当前 package；review 先 package 检查或全局 audit；audit 有缺口时只允许有界 repair，不重新规划已完成 package；close 通过后才允许 finish/archive。执行中的锚点漂移只能通过经批准的 amend（计划变更）恢复到 planning，不能由聊天、运行成功、直接改方案文档或临时新方案覆盖。run finished、package done、task closed、claim approved 是四种不同状态，不能互相替代。
+阶段推进：planning 先 plan/validate；validate 会冻结当前目标、验收、研究协议和任务方案契约部分哈希为 plan anchor（计划锚点），并把完整锚点追加到事件历史；`Notes`（说明）、`Progress`（进度）和 `Experiment Log`（实验记录）可追加执行记录而不改变方案；ready 显示下一动作；running 只执行当前 package；review 先 package 检查或全局 audit；audit 有缺口时只允许有界 repair，不重新规划已完成 package；close 通过后才允许 finish/archive。执行中的锚点漂移只能通过经批准的 amend（计划变更）恢复到 planning，不能由聊天、运行成功、直接改方案正文或临时新方案覆盖。run finished、package done、task closed、claim approved 是四种不同状态，不能互相替代。
 
 ### Workspace 系统
 

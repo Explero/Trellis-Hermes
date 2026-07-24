@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,11 @@ from .paths import FILE_TASK_JSON, get_developer, get_repo_root
 
 
 ACTIVE_PACKAGE_STATUSES = {"running", "review", "blocked"}
+ANCHOR_HISTORY_EVENTS = {
+    "plan_validated",
+    "plan_anchor_initialized",
+    "plan_drift_detected",
+}
 
 
 def reconcile_task_lifecycle(
@@ -134,13 +140,23 @@ def _reconcile_in_memory(
         and anchor["status"] == "missing"
         and phase_before_reconcile not in {"planning", "closed"}
     ):
-        data["plan_anchor"] = create_plan_anchor(
-            data,
-            task_dir,
-            origin="legacy_migration",
-        )
-        issues.append("legacy plan anchor initialized")
-        anchor = plan_anchor_status(data, task_dir)
+        history_state = _anchor_history_state(task_dir)
+        if history_state == "none":
+            data["plan_anchor"] = create_plan_anchor(
+                data,
+                task_dir,
+                origin="legacy_migration",
+            )
+            issues.append("legacy plan anchor initialized")
+            anchor = plan_anchor_status(data, task_dir)
+        else:
+            detail = (
+                "plan anchor is missing after prior validation"
+                if history_state == "anchored"
+                else "plan anchor history is unreadable"
+            )
+            _block_for_plan_integrity(data, current, detail)
+            issues.append(detail)
     elif (
         initialize_legacy_anchor
         and anchor.get("upgrade_required") is True
@@ -192,8 +208,19 @@ def _reconcile_in_memory(
         structural_change = True
         issues.append("inconsistent closed markers were reopened instead of auto-closing")
     elif all(closed_markers):
-        data["status"] = "completed"
-        data["current_work_package"] = None
+        if _has_task_closed_event(task_dir):
+            data["status"] = "completed"
+            data["current_work_package"] = None
+        else:
+            _block_for_plan_integrity(
+                data,
+                None,
+                "closed markers lack task_closed event",
+                phase="blocked",
+                next_action="Run closure.py audit and closure.py close to record the verified closure.",
+                blocker_prefix="closure integrity",
+            )
+            issues.append("closed markers were reopened because task_closed event is missing")
     else:
         blocked_packages = [item for item in packages if item.get("status") == "blocked"]
         blockers = _string_list(data.get("blockers"))
@@ -267,3 +294,64 @@ def _string_list(value: Any) -> list[str]:
 
 def _dedupe(values: list[str]) -> list[str]:
     return list(dict.fromkeys(values))
+
+
+def _anchor_history_state(task_dir: Path) -> str:
+    """Distinguish a pre-anchor task from a lost modern anchor."""
+    path = task_dir / "hermes" / "task-events.jsonl"
+    if not path.exists():
+        return "none"
+    try:
+        events = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, json.JSONDecodeError):
+        return "unreadable"
+    return (
+        "anchored"
+        if any(
+            isinstance(event, dict)
+            and event.get("event_type") in ANCHOR_HISTORY_EVENTS
+            for event in events
+        )
+        else "none"
+    )
+
+
+def _has_task_closed_event(task_dir: Path) -> bool:
+    path = task_dir / "hermes" / "task-events.jsonl"
+    try:
+        return any(
+            isinstance(event, dict)
+            and event.get("event_type") == "task_closed"
+            and event.get("new_state") == "closed"
+            for event in (
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+        )
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _block_for_plan_integrity(
+    data: dict[str, Any],
+    current: dict[str, Any] | None,
+    detail: str,
+    *,
+    phase: str = "blocked",
+    next_action: str = "Restore the plan record or record an approved closure.py amend before continuing.",
+    blocker_prefix: str = "plan anchor drift",
+) -> None:
+    blocker = f"{blocker_prefix}: {detail}"
+    if current is not None and current.get("status") not in DISPOSED_PACKAGE_STATUSES:
+        current["status"] = "blocked"
+        current["blocker"] = blocker
+    data["blockers"] = _dedupe([*_string_list(data.get("blockers")), blocker])
+    data["closure_state"] = "open"
+    data["hermes_phase"] = phase
+    data["status"] = "in_progress"
+    data["next_action"] = next_action

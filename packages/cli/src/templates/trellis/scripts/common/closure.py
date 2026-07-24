@@ -74,11 +74,30 @@ PACKAGE_STATUSES = {
     "waived",
 }
 DISPOSED_PACKAGE_STATUSES = {"done", "deferred", "waived"}
-PLAN_ANCHOR_SCHEMA = "hermes-plan-anchor/v2"
-LEGACY_PLAN_ANCHOR_SCHEMAS = {"hermes-plan-anchor/v1"}
+PLAN_ANCHOR_SCHEMA = "hermes-plan-anchor/v3"
+LEGACY_PLAN_ANCHOR_SCHEMAS = {"hermes-plan-anchor/v1", "hermes-plan-anchor/v2"}
 PLAN_DOCUMENT_NAMES = ("prd.md", "design.md", "implement.md")
 PLAN_DRIFT_BLOCKER_PREFIX = "plan anchor drift:"
 PENDING_PLAN_PROJECTION_FIELD = "pending_plan_projection"
+NON_CONTRACT_PLAN_SECTION_HEADINGS = {
+    "notes",
+    "progress",
+    "experiment log",
+    "experiments",
+    "run log",
+    "results",
+    "observations",
+    "changelog",
+    "status",
+    "备注",
+    "说明",
+    "进度",
+    "实验记录",
+    "运行记录",
+    "结果记录",
+    "观察记录",
+    "变更记录",
+}
 HIGH_RISK_FIELDS = {
     "closure_mode",
     "hypothesis",
@@ -470,7 +489,14 @@ def plan_anchor_status(
     )
     if schema in LEGACY_PLAN_ANCHOR_SCHEMAS or incomplete_current_schema:
         current = plan_anchor_projection(data, task_dir)
-        if schema in LEGACY_PLAN_ANCHOR_SCHEMAS:
+        if schema == "hermes-plan-anchor/v2":
+            current["plan_documents"] = _plan_document_hashes(
+                task_dir,
+                data.get("decision_ref"),
+                data.get("plan_change_ref"),
+                legacy_full_text=True,
+            )
+        if schema == "hermes-plan-anchor/v1":
             current.pop("plan_documents", None)
         if "research_contract" not in projection and not current.get("research_contract"):
             current.pop("research_contract", None)
@@ -602,6 +628,7 @@ def _normalize_contract_value(value: Any) -> Any:
 def _plan_document_hashes(
     task_dir: Path | None,
     *decision_refs: Any,
+    legacy_full_text: bool = False,
 ) -> list[dict[str, Any]]:
     if task_dir is None:
         return []
@@ -637,7 +664,11 @@ def _plan_document_hashes(
         except (OSError, UnicodeDecodeError, ValueError):
             records.append({"path": ref, "status": "unreadable", "hash": None})
             continue
-        normalized = _normalize_plan_document(content)
+        normalized = _normalize_plan_document(
+            content,
+            path=path,
+            legacy_full_text=legacy_full_text,
+        )
         records.append({
             "path": path,
             "status": "present",
@@ -646,10 +677,30 @@ def _plan_document_hashes(
     return sorted(records, key=lambda item: str(item["path"]))
 
 
-def _normalize_plan_document(content: str) -> str:
+def _normalize_plan_document(
+    content: str,
+    *,
+    path: str,
+    legacy_full_text: bool = False,
+) -> str:
+    """Hash plan commitments while allowing append-only work notes."""
     lines = []
+    excluded_section_level: int | None = None
     for raw in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw.rstrip()
+        if not legacy_full_text and path in PLAN_DOCUMENT_NAMES:
+            heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+            if heading:
+                level = len(line.lstrip()) - len(line.lstrip().lstrip("#"))
+                if excluded_section_level is not None and level <= excluded_section_level:
+                    excluded_section_level = None
+                normalized_heading = " ".join(heading.group(1).casefold().split())
+                if excluded_section_level is None and normalized_heading in NON_CONTRACT_PLAN_SECTION_HEADINGS:
+                    excluded_section_level = level
+            if excluded_section_level is not None:
+                continue
+        if excluded_section_level is not None:
+            continue
         line = re.sub(r"^(\s*[-*+]\s*)\[[ xX]\]", r"\1[ ]", line)
         lines.append(line)
     return "\n".join(lines).strip() + "\n"

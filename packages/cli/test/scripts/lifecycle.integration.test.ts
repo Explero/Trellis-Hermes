@@ -193,7 +193,7 @@ describe.skipIf(!hasPython())("Hermes task lifecycle reconciliation", () => {
     const upgraded = readTask() as ReturnType<typeof task> & {
       plan_anchor: { schema: string; origin: string; projection: { plan_documents: unknown[] } };
     };
-    expect(upgraded.plan_anchor.schema).toBe("hermes-plan-anchor/v2");
+    expect(upgraded.plan_anchor.schema).toBe("hermes-plan-anchor/v3");
     expect(upgraded.plan_anchor.origin).toBe("schema_upgrade");
     expect(upgraded.plan_anchor.projection.plan_documents).toBeDefined();
     expect(upgraded.hermes_revision).toBe(1);
@@ -201,10 +201,50 @@ describe.skipIf(!hasPython())("Hermes task lifecycle reconciliation", () => {
       fs.readFileSync(path.join(taskDir, "hermes", "task-events.jsonl"), "utf-8").trim(),
     ) as { event_type: string; plan_anchor?: { schema?: string } };
     expect(event.event_type).toBe("plan_anchor_initialized");
-    expect(event.plan_anchor?.schema).toBe("hermes-plan-anchor/v2");
+    expect(event.plan_anchor?.schema).toBe("hermes-plan-anchor/v3");
 
     expect(reconcile().status).toBe(0);
     expect(readTask().hermes_revision).toBe(1);
+  });
+
+  it("upgrades a clean v2 full-document anchor without treating notes as drift", () => {
+    writeTask(task());
+    fs.writeFileSync(
+      path.join(taskDir, "prd.md"),
+      "# PRD\n\n## Requirements\n\n- Fixed scope.\n\n## Notes\n\n- Execution detail.\n",
+      "utf-8",
+    );
+    const legacy = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        [
+          "import json, sys",
+          "from pathlib import Path",
+          "sys.path.insert(0, '.trellis/scripts')",
+          "from common.closure import create_plan_anchor, _plan_anchor_hash, _plan_document_hashes",
+          "path = Path('.trellis/tasks/demo/task.json')",
+          "data = json.loads(path.read_text(encoding='utf-8'))",
+          "anchor = create_plan_anchor(data, path.parent)",
+          "anchor['schema'] = 'hermes-plan-anchor/v2'",
+          "anchor['projection']['plan_documents'] = _plan_document_hashes(path.parent, legacy_full_text=True)",
+          "anchor['hash'] = _plan_anchor_hash(anchor['projection'])",
+          "data['plan_anchor'] = anchor",
+          "path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')",
+        ].join("; "),
+      ],
+      { cwd: root, encoding: "utf-8" },
+    );
+    expect(legacy.status, legacy.stderr).toBe(0);
+
+    expect(reconcile().status).toBe(0);
+    const upgraded = readTask() as ReturnType<typeof task> & {
+      plan_anchor: { schema: string; origin: string };
+    };
+    expect(upgraded.plan_anchor).toMatchObject({
+      schema: "hermes-plan-anchor/v3",
+      origin: "schema_upgrade",
+    });
   });
 
   it("never accepts evidence, disposes a package, or closes a task", () => {
@@ -227,6 +267,25 @@ describe.skipIf(!hasPython())("Hermes task lifecycle reconciliation", () => {
     expect(current.status).toBe("in_progress");
   });
 
+  it("does not recreate a plan anchor that disappeared after validation", () => {
+    writeTask(task());
+    expect(reconcile().status).toBe(0);
+    const anchored = readTask() as ReturnType<typeof task> & {
+      plan_anchor?: unknown;
+    };
+    delete anchored.plan_anchor;
+    writeTask(anchored);
+
+    expect(reconcile().status).toBe(0);
+    const current = readTask() as ReturnType<typeof task> & {
+      plan_anchor?: unknown;
+    };
+    expect(current.plan_anchor).toBeUndefined();
+    expect(current.hermes_phase).toBe("blocked");
+    expect(current.status).toBe("in_progress");
+    expect(current.blockers.join(" ")).toContain("missing after prior validation");
+  });
+
   it("reopens inconsistent close markers instead of completing the task", () => {
     writeTask(task({
       status: "completed",
@@ -240,5 +299,22 @@ describe.skipIf(!hasPython())("Hermes task lifecycle reconciliation", () => {
     expect(current.closure_state).toBe("open");
     expect(current.hermes_phase).toBe("review");
     expect(current.status).toBe("in_progress");
+  });
+
+  it("does not accept matching close markers without a close event", () => {
+    writeTask(task({
+      status: "completed",
+      closure_state: "closed",
+      hermes_phase: "closed",
+      current_work_package: null,
+      work_packages: [{ ...task().work_packages[0], status: "done" }],
+    }));
+
+    expect(reconcile().status).toBe(0);
+    const current = readTask();
+    expect(current.closure_state).toBe("open");
+    expect(current.hermes_phase).toBe("blocked");
+    expect(current.status).toBe("in_progress");
+    expect(current.blockers.join(" ")).toContain("task_closed event");
   });
 });
