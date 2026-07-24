@@ -81,7 +81,7 @@ python3 ./.trellis/scripts/task.py create-pr [name] [--dry-run]
 
 > 可运行 `python3 ./.trellis/scripts/task.py --help` 查看权威且最新的命令列表。
 
-**当前任务机制**：`task.py create` 会创建任务目录，并在存在会话身份时自动设置当前会话的活动任务指针，这样 planning breadcrumb 会立即生效。新任务默认带有 lean closure 字段；先运行 `closure.py plan` 和 `closure.py validate`，再运行 `task.py start`。启动后原版 `task.json.status` 仍从 `planning` 切换为 `in_progress`，Hermes 同时只启动一个 ready 工作包。状态文件保存在 `.trellis/.runtime/sessions/` 下。如果 hook 输入、`TRELLIS_CONTEXT_ID` 或平台原生会话环境变量里都没有上下文 key，则不会有活动任务。`task.py finish` 只删除当前会话文件（不改任务状态）。closure 任务只有在 `closure.py close` 成功后才能 archive；旧版非 closure 任务继续按原版兼容归档，并显示兼容提示。
+**当前任务机制**：`task.py create` 会创建任务目录，并在存在会话身份时自动设置当前会话的活动任务指针，这样 planning breadcrumb 会立即生效。新任务默认带有 lean closure 字段；先运行 `closure.py plan` 和 `closure.py validate`，再运行 `task.py start`。启动后原版 `task.json.status` 仍从 `planning` 切换为 `in_progress`，Hermes 同时只启动一个 ready 工作包。默认启用的内置生命周期协调器会在任务命令、每轮续接和代理返回边界幂等修复可推导状态；它不接受证据、不处置工作包、不批准主张，也不关闭任务。状态文件保存在 `.trellis/.runtime/sessions/` 下。如果 hook 输入、`TRELLIS_CONTEXT_ID` 或平台原生会话环境变量里都没有上下文 key，则不会有活动任务。`task.py finish` 只删除当前会话文件（不改任务状态）。closure 任务只有在 `closure.py close` 成功后才能 archive；旧版非 closure 任务继续按原版兼容归档，并显示兼容提示。
 
 ### Lean Research Closure
 
@@ -128,7 +128,7 @@ python3 ./.trellis/scripts/hermes/dispatch.py run --task <task> --job-id <job> -
 
 Hermes 正式角色只保留 planner、researcher、coder、runner、reviewer；Profile 只表示角色内的当前工作模式。Agent Context Firewall 只正式支持 Claude Code 和 Codex：派发文件绑定 `hermes_revision`、当前 package 和最多 3 个引用；Claude Agent 只接收 `job_id`，Codex 使用同一派发和结果文件。原版 `trellis-implement` / `trellis-check` / `trellis-research` 继续使用原有兼容路径。
 
-阶段推进：planning 先 plan/validate；ready 显示下一动作；running 只执行当前 package；review 先 package 检查或全局 audit；audit 有缺口时只允许有界 repair，不重新规划已完成 package；close 通过后才允许 finish/archive。run finished、package done、task closed、claim approved 是四种不同状态，不能互相替代。
+阶段推进：planning 先 plan/validate；validate 会冻结当前目标、验收、研究协议和任务方案文档哈希为 plan anchor（计划锚点），并把完整锚点追加到事件历史；ready 显示下一动作；running 只执行当前 package；review 先 package 检查或全局 audit；audit 有缺口时只允许有界 repair，不重新规划已完成 package；close 通过后才允许 finish/archive。执行中的锚点漂移只能通过经批准的 amend（计划变更）恢复到 planning，不能由聊天、运行成功、直接改方案文档或临时新方案覆盖。run finished、package done、task closed、claim approved 是四种不同状态，不能互相替代。
 
 ### Workspace 系统
 

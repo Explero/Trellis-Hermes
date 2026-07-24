@@ -109,6 +109,29 @@ function setupMainRepo(
   writeTaskArtifacts(repoRoot, taskName, prd, implementPlan);
 }
 
+function anchorClosureTask(repoRoot: string, taskName: string): void {
+  const result = spawnSync(
+    PYTHON,
+    [
+      "-c",
+      [
+        "import json, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, '.trellis/scripts')",
+        "from common.closure import create_plan_anchor",
+        `path = Path('.trellis/tasks/${taskName}/task.json')`,
+        "task = json.loads(path.read_text(encoding='utf-8'))",
+        "task['plan_anchor'] = create_plan_anchor(task, path.parent)",
+        "path.write_text(json.dumps(task, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')",
+      ].join("; "),
+    ],
+    { cwd: repoRoot, encoding: "utf-8" },
+  );
+  if (result.status !== 0) {
+    throw new Error(result.stderr || result.stdout || "plan anchor creation failed");
+  }
+}
+
 function setSessionActiveTask(
   repoRoot: string,
   taskName: string,
@@ -813,7 +836,8 @@ describe("shared-hooks capability table", () => {
         /<task-resume>\n([\s\S]*?)\n<\/task-resume>/.exec(
           longAction.hookSpecificOutput.additionalContext,
         )?.[1] ?? "";
-      expect(resume).toContain("PACKAGE_HEAD");
+      expect(resume).toContain("current package=WP1");
+      expect(resume).not.toContain("PACKAGE_HEAD");
       expect(resume).not.toContain("PACKAGE_TAIL");
       expect(resume.length).toBeLessThanOrEqual(800);
     } finally {
@@ -1224,6 +1248,7 @@ describe.skipIf(!hasPython())(
       for (const name of ["direct.md", "second.md", "third.md", "fourth.md"]) {
         fs.writeFileSync(path.join(repoRoot, "docs", name), name, "utf-8");
       }
+      anchorClosureTask(repoRoot, taskName);
       const created = runDispatchCli(repoRoot, [
         "create", "--task", taskName, "--job-id", "review-source",
         "--role", "researcher", "--profile", "codebase",
@@ -1282,6 +1307,7 @@ describe.skipIf(!hasPython())(
         current_work_package: null,
       });
       fs.writeFileSync(taskPath, `${JSON.stringify(task)}\n`, "utf-8");
+      anchorClosureTask(repoRoot, taskName);
       const source = runDispatchCli(repoRoot, [
         "create", "--task", taskName, "--job-id", "legacy-source",
         "--role", "researcher", "--profile", "codebase",
@@ -1615,6 +1641,7 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       current_work_package: null,
     });
     fs.writeFileSync(taskPath, `${JSON.stringify(task)}\n`, "utf-8");
+    anchorClosureTask(repoRoot, taskName);
     setSessionActiveTask(repoRoot, taskName);
   });
 

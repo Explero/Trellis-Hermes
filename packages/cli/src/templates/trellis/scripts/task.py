@@ -162,6 +162,26 @@ def _validate_hermes_experiment(repo_root, task_dir) -> bool:
     return False
 
 
+def _reconcile_hermes_lifecycle(repo_root, task_dir, reason: str):
+    """Reconcile safe derived closure state and return the current task data."""
+    task_json_path = task_dir / FILE_TASK_JSON
+    data = read_json(task_json_path) if task_json_path.is_file() else None
+    if not isinstance(data, dict):
+        return data
+    from common.closure import is_closure_task
+    if not is_closure_task(data):
+        return data
+    from common.lifecycle import reconcile_task_lifecycle
+    reconcile_task_lifecycle(
+        task_dir,
+        data,
+        root=repo_root,
+        actor=get_developer(repo_root) or "hermes/task",
+        reason=reason,
+    )
+    return data
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     """Create a task, then initialize Hermes when the local Hermes CLI exists."""
     repo_root = get_repo_root()
@@ -205,7 +225,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         task_dir = str(full_path)
 
     task_json_path = full_path / FILE_TASK_JSON
-    task_data = read_json(task_json_path) if task_json_path.is_file() else None
+    task_data = _reconcile_hermes_lifecycle(repo_root, full_path, "task.py start")
     closure_package_id = None
 
     if isinstance(task_data, dict):
@@ -301,6 +321,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
         return 0
 
     task_json_path = repo_root / current / FILE_TASK_JSON
+
+    task_dir = task_json_path.parent
+    if task_dir.is_dir():
+        _reconcile_hermes_lifecycle(repo_root, task_dir, "task.py finish")
 
     cleared = clear_active_task(repo_root)
 

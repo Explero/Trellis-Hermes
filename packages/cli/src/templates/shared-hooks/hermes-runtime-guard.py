@@ -1363,6 +1363,34 @@ def is_hermes_closure_task(task_data: dict[str, Any]) -> bool:
     )
 
 
+def reconcile_active_task_data(
+    root: Path,
+    task: str | None,
+    task_data: dict[str, Any],
+    event_name: str,
+    platform: str | None,
+) -> dict[str, Any]:
+    """Apply safe lifecycle repairs without making hook availability brittle."""
+    if not task or not is_hermes_closure_task(task_data):
+        return task_data
+    scripts_dir = root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.lifecycle import reconcile_task_lifecycle  # type: ignore[import-not-found]
+        reconcile_task_lifecycle(
+            root / ".trellis" / "tasks" / task,
+            task_data,
+            root=root,
+            actor=f"hook/{platform or 'unknown'}",
+            reason=f"{event_name or 'hook'} lifecycle check",
+            initialize_legacy_anchor=False,
+        )
+    except Exception:
+        pass
+    return task_data
+
+
 def record_hook_heartbeat(
     root: Path,
     platform: str | None,
@@ -1546,6 +1574,14 @@ def handle_agent_result_event(
         if state.get("status") not in {"blocked", "failed", "stale"}:
             return block_payload(event_name, "Hermes Context Firewall: final Agent result is missing.")
 
+    reconcile_active_task_data(
+        root,
+        task,
+        task_data,
+        event_name,
+        detect_platform(data),
+    )
+
     if event_name == "PostToolUse":
         tool_response = data.get("tool_response")
         if isinstance(tool_response, dict) and tool_response.get("status") == "async_launched":
@@ -1641,6 +1677,7 @@ def main() -> int:
     runtime_root = root / ".trellis" / "scripts" / "hermes"
     task = resolve_active_task(root, data)
     task_data = read_active_task_data(root, task)
+    task_data = reconcile_active_task_data(root, task, task_data, event_name, platform)
     record_hook_heartbeat(
         root,
         platform,

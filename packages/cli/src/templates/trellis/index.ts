@@ -81,6 +81,7 @@ export const commonTasks = readTemplate("scripts/common/tasks.py");
 export const commonTaskContext = readTemplate("scripts/common/task_context.py");
 export const commonTaskStore = readTemplate("scripts/common/task_store.py");
 export const commonClosure = readTemplate("scripts/common/closure.py");
+export const commonLifecycle = readTemplate("scripts/common/lifecycle.py");
 export const commonRoles = readTemplate("scripts/common/roles.py");
 export const commonDispatch = readTemplate("scripts/common/dispatch.py");
 export const commonFirewall = readTemplate("scripts/common/firewall.py");
@@ -153,6 +154,7 @@ export function getAllScripts(): Map<string, string> {
   scripts.set("common/task_context.py", commonTaskContext);
   scripts.set("common/task_store.py", commonTaskStore);
   scripts.set("common/closure.py", commonClosure);
+  scripts.set("common/lifecycle.py", commonLifecycle);
   scripts.set("common/roles.py", commonRoles);
   scripts.set("common/dispatch.py", commonDispatch);
   scripts.set("common/firewall.py", commonFirewall);

@@ -21,7 +21,8 @@
 | `session_commit_message`（会话提交说明） | 日志自动提交说明 |
 | `max_journal_lines`（日志最大行数） | 工作日志轮转阈值，默认 2000 |
 | `session_auto_commit`（会话自动提交） | 设为 `false`（关闭）可避免脚本自动提交 |
-| `hooks`（生命周期钩子） | 任务创建、启动、结束和归档后的命令 |
+| `task_lifecycle.enabled`（内置任务生命周期） | 默认 `true`（启用）；幂等修复可推导状态，不自动完成工作包或任务 |
+| `hooks`（自定义生命周期钩子） | 任务创建、启动、结束和归档后的可选 Shell 命令；默认留空 |
 | `packages`（包列表） | 多包项目路径和类型 |
 | `codex.dispatch_mode`（Codex 调度模式） | 旧 Trellis 实现/检查代理的路由设置；不会把 Hermes 原生派发升级为强门禁 |
 
@@ -33,6 +34,7 @@
 | --- | --- |
 | `TRELLIS_HOOKS=0`（关闭钩子） | 明确关闭钩子；派发和关闭时提示当前处于协议约束模式 |
 | `TRELLIS_DISABLE_HOOKS=1`（禁用钩子） | 与上一项相同，用于兼容现有启动方式 |
+| `TRELLIS_TASK_LIFECYCLE=0`（关闭任务生命周期） | 仅关闭内置状态协调，主要用于诊断；不改变显式 Closure 命令的门禁 |
 | `TRELLIS_HOOKS_ACTIVE=1`（钩子活动标记） | 仅作状态提示；必须同时存在签名且新鲜的心跳，不能单独通过门禁 |
 | `TRELLIS_PLATFORM`（平台） | 仅接受 `claude`（Claude）或 `codex`（Codex）作为正式防火墙平台 |
 | `TRELLIS_CONTEXT_FIREWALL_HEARTBEAT_TTL`（心跳有效期） | 新鲜心跳的秒数，默认 900 |
@@ -53,7 +55,7 @@ python3 ./.trellis/scripts/hermes/experiment.py validate --task "$TASK"
 
 ## 失败恢复
 
-生命周期钩子失败只会警告，不阻止主操作；实验配置失败会阻止任务启动和运行，应先修正。
+自定义生命周期钩子失败只会警告，不阻止主操作；内置协调器写入失败会保留原状态并要求修复。实验配置失败会阻止任务启动和运行，应先修正。
 
 ## 验证记录
 

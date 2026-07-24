@@ -53,7 +53,8 @@ from .task_utils import (
     resolve_task_dir,
     run_task_hooks,
 )
-from .closure import closure_defaults, is_closure_task
+from .closure import ClosureError, append_event, closure_defaults, is_closure_task, plan_anchor_status
+from .lifecycle import reconcile_task_lifecycle
 
 
 # =============================================================================
@@ -94,6 +95,10 @@ def _closure_archive_errors(task_dir: Path, data: dict[str, object]) -> list[str
         errors.append("task status is not completed")
     if data.get("current_work_package") is not None:
         errors.append("a work package is still current")
+    if data.get("plan_anchor") is not None:
+        anchor = plan_anchor_status(data, task_dir)
+        if anchor["status"] != "clean":
+            errors.append(f"plan anchor is {anchor['status']}")
     packages = data.get("work_packages")
     if not isinstance(packages, list) or any(
         not isinstance(item, dict) or item.get("status") not in {"done", "deferred", "waived"}
@@ -367,6 +372,13 @@ def cmd_create(args: argparse.Namespace) -> int:
     # Output relative path for script chaining
     print(f"{DIR_WORKFLOW}/{DIR_TASKS}/{dir_name}")
 
+    reconcile_task_lifecycle(
+        task_dir,
+        task_data,
+        root=repo_root,
+        actor=creator,
+        reason="task.py create",
+    )
     run_task_hooks("after_create", task_json_path, repo_root)
     return 0
 
@@ -410,6 +422,13 @@ def cmd_archive(args: argparse.Namespace) -> int:
         data = read_json(task_json_path)
         if data:
             if is_closure_task(data):
+                reconcile_task_lifecycle(
+                    task_dir,
+                    data,
+                    root=repo_root,
+                    actor=get_developer(repo_root) or "hermes/task",
+                    reason="task.py archive",
+                )
                 closure_errors = _closure_archive_errors(task_dir, data)
                 if closure_errors:
                     print(
@@ -463,6 +482,19 @@ def cmd_archive(args: argparse.Namespace) -> int:
         year_month = archive_dest.parent.name
         print(colored(f"Archived: {dir_name} -> archive/{year_month}/", Colors.GREEN), file=sys.stderr)
 
+        archived_json = archive_dest / FILE_TASK_JSON
+        try:
+            append_event(
+                archive_dest,
+                "task_archived",
+                actor=get_developer(repo_root) or "hermes/task",
+                old_state="closed",
+                new_state="archived",
+                reason="task.py archive",
+            )
+        except ClosureError as exc:
+            print(colored(f"Warning: archived task event was not recorded: {exc}", Colors.YELLOW), file=sys.stderr)
+
         # Auto-commit unless --no-commit
         if not getattr(args, "no_commit", False):
             _auto_commit_archive(dir_name, repo_root, modified_children)
@@ -471,7 +503,6 @@ def cmd_archive(args: argparse.Namespace) -> int:
         print(f"{DIR_WORKFLOW}/{DIR_TASKS}/{DIR_ARCHIVE}/{year_month}/{dir_name}")
 
         # Run hooks with the archived path
-        archived_json = archive_dest / FILE_TASK_JSON
         run_task_hooks("after_archive", archived_json, repo_root)
         return 0
 

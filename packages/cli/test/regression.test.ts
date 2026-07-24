@@ -2991,7 +2991,7 @@ describe("regression: current-task path normalization", () => {
       next_action?: unknown;
     };
     expect(data.current_phase).toBeUndefined();
-    expect(data.next_action).toBeNull();
+    expect(data.next_action).toBe("Set intent with closure.py plan.");
   });
 
   // ------------------------------------------------------------

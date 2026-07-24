@@ -34,6 +34,7 @@ const REQUIRED_FILES = [
   "packages/cli/src/templates/trellis/hermes/roles/reviewer.md",
   "packages/cli/src/templates/trellis/scripts/closure.py",
   "packages/cli/src/templates/trellis/scripts/common/closure.py",
+  "packages/cli/src/templates/trellis/scripts/common/lifecycle.py",
   "packages/cli/src/templates/trellis/scripts/common/roles.py",
   "packages/cli/src/templates/trellis/scripts/common/dispatch.py",
   "packages/cli/src/templates/trellis/scripts/common/firewall.py",

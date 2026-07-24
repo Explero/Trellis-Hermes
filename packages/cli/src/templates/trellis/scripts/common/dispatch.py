@@ -19,6 +19,7 @@ from .closure import (
     is_closure_task,
     now_utc,
     package_by_id,
+    plan_anchor_status,
     save_task,
     task_state_lock,
     write_handoff,
@@ -195,6 +196,10 @@ def create_dispatch(
     if not is_closure_task(task):
         raise DispatchError("not_hermes_task", "dispatch is available only for Hermes closure tasks")
     revision = _task_revision(task)
+    anchor = plan_anchor_status(task, task_dir)
+    if anchor["status"] in {"drifted", "invalid"}:
+        changed = ", ".join(anchor["differences"][:3]) or "plan contract"
+        raise DispatchError("plan_drift", f"plan anchor drift detected: {changed}; record an approved amendment")
     objective = _required_text(spec.get("objective"), "objective")
     _check_sensitive_text(objective, "objective")
     try:
@@ -211,6 +216,14 @@ def create_dispatch(
 
     role = normalized.role
     profile = normalized.profile
+    if anchor["status"] == "missing" and (
+        task.get("hermes_phase") != "planning"
+        or role not in {"planner", "researcher"}
+    ):
+        raise DispatchError(
+            "plan_not_validated",
+            "formal execution or review requires closure.py validate and a plan anchor",
+        )
     work_package = _normalize_optional_text(spec.get("work_package"))
     parent_job_id = _normalize_optional_text(spec.get("parent_job_id"))
     constraints = closure_constraints(task)
@@ -293,6 +306,8 @@ def create_dispatch(
         "task_path": _repo_relative(task_dir, repo_root),
         "task_revision": revision,
         "hermes_revision": revision,
+        "plan_anchor_id": anchor["id"],
+        "plan_anchor_hash": anchor["hash"],
         "closure_mode": mode,
         "constraints": constraints,
         "role": role,
@@ -460,6 +475,23 @@ def validate_dispatch(
         )
     if dispatch.get("task_revision") != dispatch.get("hermes_revision"):
         errors.append("task_revision")
+    anchor = plan_anchor_status(task, task_dir)
+    if anchor["status"] in {"drifted", "invalid"}:
+        changed = ", ".join(anchor["differences"][:3]) or "plan contract"
+        raise DispatchError("plan_drift", f"plan anchor drift detected: {changed}; record an approved amendment")
+    if before_execution and anchor["status"] == "missing" and (
+        task.get("hermes_phase") != "planning"
+        or dispatch.get("role") not in {"planner", "researcher"}
+    ):
+        raise DispatchError(
+            "plan_not_validated",
+            "formal execution or review requires closure.py validate and a plan anchor",
+        )
+    if anchor["status"] == "clean" and (
+        dispatch.get("plan_anchor_id") != anchor["id"]
+        or dispatch.get("plan_anchor_hash") != anchor["hash"]
+    ):
+        raise DispatchError("stale_dispatch", "dispatch plan anchor does not match the approved plan")
     try:
         parent_job_id = _normalize_optional_text(dispatch.get("parent_job_id"))
         if dispatch.get("parent_job_id") != parent_job_id:
@@ -624,6 +656,11 @@ def build_canonical_prompt(dispatch: dict[str, Any]) -> str:
         "Hermes Agent Context Firewall dispatch",
         f"job_id: {dispatch.get('job_id')}",
         f"task: {dispatch.get('task_path')} @ revision {dispatch.get('hermes_revision')}",
+        "plan_anchor: " + (
+            f"{dispatch.get('plan_anchor_id')} @ {dispatch.get('plan_anchor_hash')}"
+            if dispatch.get("plan_anchor_id") and dispatch.get("plan_anchor_hash")
+            else "legacy-unanchored"
+        ),
         f"role: {dispatch.get('role')}:{dispatch.get('profile')}",
         f"work_package: {dispatch.get('work_package') or 'null'}",
         f"parent_job_id: {dispatch.get('parent_job_id') or 'null'}",

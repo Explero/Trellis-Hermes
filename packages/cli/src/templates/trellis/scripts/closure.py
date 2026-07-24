@@ -33,6 +33,7 @@ from common.closure import (
     validate_and_ready,
     write_handoff,
 )
+from common.lifecycle import reconcile_task_lifecycle
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
@@ -124,7 +125,11 @@ def parser() -> argparse.ArgumentParser:
     amend.add_argument("--value", required=True, help="JSON value or plain string")
     amend.add_argument("--reason", required=True)
     amend.add_argument("--affected-package", action="append", default=[])
-    amend.add_argument("--approved-by", help="Required for high-risk research contract changes")
+    amend.add_argument("--approved-by", help="Required for high-risk or validated acceptance changes")
+    amend.add_argument(
+        "--decision-ref",
+        help="Required for approved post-validation acceptance or research-contract changes",
+    )
 
     audit = subparsers.add_parser("audit", help="Audit closure without making a new plan")
     add_common(audit)
@@ -155,6 +160,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("Compatibility mode: legacy non-Hermes task; run closure.py plan to opt in.")
                 return 0
             raise ClosureError("legacy non-Hermes task; run closure.py plan before closure commands")
+        if is_closure_task(data) and args.command != "plan":
+            reconcile_task_lifecycle(
+                task_dir,
+                data,
+                root=repo_root,
+                actor=actor,
+                reason=f"closure.py {args.command}",
+            )
         if args.command == "plan":
             warnings = plan_closure(
                 task_dir,
@@ -267,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                 actor=actor,
                 affected_packages=args.affected_package,
                 approved_by=args.approved_by,
+                decision_ref=args.decision_ref,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0

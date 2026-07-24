@@ -36,6 +36,13 @@ max_journal_lines: 2000
 # Task Lifecycle Hooks
 #-------------------------------------------------------------------------------
 
+# Deterministic Hermes task-state reconciliation is enabled by default.
+# It repairs only derived state and never accepts evidence, completes a work
+# package, approves a claim, or closes a task. Set enabled to false only when
+# diagnosing lifecycle behavior; custom shell hooks below remain opt-in.
+task_lifecycle:
+  enabled: true
+
 # Shell commands to run after task lifecycle events.
 # Each hook receives TASK_JSON_PATH environment variable pointing to task.json.
 # Hook failures print a warning but do not block the main operation.

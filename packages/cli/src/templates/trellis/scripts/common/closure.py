@@ -49,6 +49,19 @@ DECISION_SECTION_HEADINGS = {
     "evidence": "Evidence",
     "alternatives": "Alternatives",
     "failure conditions": "Failure Conditions",
+    "original commitment": "Original Commitment",
+    "failure evidence": "Failure Evidence",
+    "failed attempts": "Failed Attempts",
+}
+PLAN_CHANGE_DECISION_SECTION_HEADINGS = {
+    "decision": "Decision",
+    "rationale": "Rationale",
+    "evidence": "Evidence",
+    "original commitment": "Original Commitment",
+    "failure evidence": "Failure Evidence",
+    "failed attempts": "Failed Attempts",
+    "alternatives": "Alternatives",
+    "failure conditions": "Failure Conditions",
 }
 PACKAGE_STATUSES = {
     "pending",
@@ -61,6 +74,11 @@ PACKAGE_STATUSES = {
     "waived",
 }
 DISPOSED_PACKAGE_STATUSES = {"done", "deferred", "waived"}
+PLAN_ANCHOR_SCHEMA = "hermes-plan-anchor/v2"
+LEGACY_PLAN_ANCHOR_SCHEMAS = {"hermes-plan-anchor/v1"}
+PLAN_DOCUMENT_NAMES = ("prd.md", "design.md", "implement.md")
+PLAN_DRIFT_BLOCKER_PREFIX = "plan anchor drift:"
+PENDING_PLAN_PROJECTION_FIELD = "pending_plan_projection"
 HIGH_RISK_FIELDS = {
     "closure_mode",
     "hypothesis",
@@ -77,6 +95,7 @@ HIGH_RISK_FIELDS = {
     "in_scope",
     "out_of_scope",
     "max_repair_count",
+    "plan_documents",
 }
 AMENDABLE_CLOSURE_FIELDS = {
     "closure_mode",
@@ -95,6 +114,9 @@ AMENDABLE_PACKAGE_FIELDS = {
     "depends_on",
 }
 EVENT_TYPES = {
+    "plan_validated",
+    "plan_anchor_initialized",
+    "plan_drift_detected",
     "phase_changed",
     "package_started",
     "package_completed",
@@ -104,6 +126,8 @@ EVENT_TYPES = {
     "grill_completed",
     "repair_started",
     "task_closed",
+    "task_archived",
+    "lifecycle_reconciled",
 }
 MICROSTEP_RE = re.compile(
     r"^(?:read|open|inspect|view|modify (?:a )?file|edit (?:a )?file|"
@@ -173,6 +197,7 @@ def closure_defaults(mode: str = "lean") -> dict[str, Any]:
         "research_change_fields": [],
         "grill_completed": False,
         "decision_ref": None,
+        "plan_change_ref": None,
         "constraints": {
             "excluded_platforms": [],
             "excluded_paths": [],
@@ -185,6 +210,7 @@ def closure_defaults(mode: str = "lean") -> dict[str, Any]:
         "repair_count": 0,
         "max_repair_count": default_repair_limit(mode),
         "hermes_revision": 0,
+        "plan_anchor": None,
         "confirmed_dispatches": [],
     }
 
@@ -310,6 +336,47 @@ def append_event(
     return record
 
 
+def _save_task_with_events(
+    task_dir: Path,
+    data: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> None:
+    """Persist one semantic task update and its events, rolling back together."""
+    with task_state_lock(task_dir):
+        original = read_json(task_dir / FILE_TASK_JSON)
+        if not isinstance(original, dict):
+            raise ClosureError("cannot read task.json before semantic update")
+        event_path = task_dir / "hermes" / "task-events.jsonl"
+        event_state = "file" if event_path.is_file() else "other" if event_path.exists() else "missing"
+        try:
+            event_before = event_path.read_text(encoding="utf-8") if event_state == "file" else ""
+        except OSError as exc:
+            raise ClosureError("failed to read task event log before semantic update") from exc
+        try:
+            save_task(task_dir, data, lock_held=True)
+            for event in events:
+                payload = dict(event)
+                event_type = str(payload.pop("event_type"))
+                append_event(task_dir, event_type, lock_held=True, **payload)
+        except Exception as exc:
+            task_restored = write_json_atomic(task_dir / FILE_TASK_JSON, original)
+            event_restored = True
+            if event_state == "file":
+                event_restored = write_text_atomic(event_path, event_before)
+            elif event_state == "missing" and event_path.is_file():
+                try:
+                    event_path.unlink()
+                except OSError:
+                    event_restored = False
+            data.clear()
+            data.update(original)
+            if not task_restored or not event_restored:
+                raise ClosureError(
+                    "semantic event failed and state rollback also failed; manual recovery required"
+                ) from exc
+            raise
+
+
 def actor_name(root: Path, explicit: str | None = None) -> str:
     return explicit or get_developer(root) or "unknown"
 
@@ -363,6 +430,426 @@ def closure_constraints(data: dict[str, Any]) -> dict[str, Any]:
         "excluded_paths": _dedupe(paths),
         "validation_level": level if level in VALIDATION_LEVELS else "targeted",
     }
+
+
+def plan_anchor_status(
+    data: dict[str, Any],
+    task_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compare the current task contract with its last validated baseline."""
+    anchor = data.get("plan_anchor")
+    if anchor is None:
+        return {"status": "missing", "id": None, "hash": None, "differences": []}
+    if not isinstance(anchor, dict):
+        return {
+            "status": "invalid",
+            "id": None,
+            "hash": None,
+            "differences": ["plan_anchor"],
+        }
+    anchor_id = anchor.get("id") if isinstance(anchor.get("id"), str) else None
+    anchor_hash = anchor.get("hash") if isinstance(anchor.get("hash"), str) else None
+    projection = anchor.get("projection")
+    schema = anchor.get("schema")
+    if (
+        not anchor_id
+        or not anchor_hash
+        or not isinstance(projection, dict)
+        or _plan_anchor_hash(projection) != anchor_hash
+    ):
+        return {
+            "status": "invalid",
+            "id": anchor_id,
+            "hash": anchor_hash,
+            "differences": ["plan_anchor"],
+            "upgrade_required": False,
+        }
+    incomplete_current_schema = schema == PLAN_ANCHOR_SCHEMA and (
+        "research_contract" not in projection
+        or "max_repair_count" not in projection
+    )
+    if schema in LEGACY_PLAN_ANCHOR_SCHEMAS or incomplete_current_schema:
+        current = plan_anchor_projection(data, task_dir)
+        if schema in LEGACY_PLAN_ANCHOR_SCHEMAS:
+            current.pop("plan_documents", None)
+        if "research_contract" not in projection and not current.get("research_contract"):
+            current.pop("research_contract", None)
+        if "max_repair_count" not in projection:
+            inferred_limit = default_repair_limit(str(projection.get("closure_mode") or "lean"))
+            if current.get("max_repair_count") == inferred_limit:
+                current.pop("max_repair_count", None)
+        differences = _plan_anchor_differences(projection, current)
+        return {
+            "status": "clean" if not differences else "drifted",
+            "id": anchor_id,
+            "hash": anchor_hash,
+            "differences": differences,
+            "upgrade_required": True,
+        }
+    if (
+        schema != PLAN_ANCHOR_SCHEMA
+    ):
+        return {
+            "status": "invalid",
+            "id": anchor_id,
+            "hash": anchor_hash,
+            "differences": ["plan_anchor"],
+        }
+    current = plan_anchor_projection(data, task_dir)
+    if task_dir is None:
+        current["plan_documents"] = deepcopy(projection.get("plan_documents", []))
+    differences = _plan_anchor_differences(projection, current)
+    return {
+        "status": "clean" if not differences else "drifted",
+        "id": anchor_id,
+        "hash": anchor_hash,
+        "differences": differences,
+        "upgrade_required": False,
+    }
+
+
+def plan_anchor_projection(
+    data: dict[str, Any],
+    task_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return the semantic task contract, excluding derived execution state."""
+    packages: list[dict[str, Any]] = []
+    for index, raw in enumerate(data.get("work_packages") or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        package = normalize_package(raw, index)
+        packages.append(
+            {
+                "id": package["id"],
+                "title": _normalize_contract_text(package["title"]),
+                "outcome": _normalize_contract_text(package["outcome"]),
+                "done_when": _normalized_contract_list(package["done_when"]),
+                "evidence_required": _normalized_contract_list(package["evidence_required"]),
+                "depends_on": _normalized_contract_list(package["depends_on"]),
+            }
+        )
+    decision_ref = data.get("decision_ref")
+    plan_change_ref = data.get("plan_change_ref")
+    meta = data.get("meta")
+    research_contract = meta.get("research_contract") if isinstance(meta, dict) else None
+    return {
+        "intent": _normalize_contract_text(data.get("intent")),
+        "in_scope": _normalized_contract_list(data.get("in_scope")),
+        "out_of_scope": _normalized_contract_list(data.get("out_of_scope")),
+        "definition_of_done": _normalized_contract_list(data.get("definition_of_done")),
+        "closure_mode": str(data.get("closure_mode") or "lean"),
+        "max_repair_count": data.get("max_repair_count"),
+        "constraints": closure_constraints(data),
+        "research_contract": _normalize_contract_value(research_contract or {}),
+        "research_route": research_route(data),
+        "research_change_fields": _normalized_contract_list(_research_change_fields(data)),
+        "decision_ref": decision_ref.strip() if isinstance(decision_ref, str) and decision_ref.strip() else None,
+        "plan_change_ref": plan_change_ref.strip() if isinstance(plan_change_ref, str) and plan_change_ref.strip() else None,
+        "plan_documents": _plan_document_hashes(task_dir, decision_ref, plan_change_ref),
+        "work_packages": sorted(packages, key=lambda item: item["id"]),
+    }
+
+
+def create_plan_anchor(
+    data: dict[str, Any],
+    task_dir: Path | None = None,
+    *,
+    origin: str = "validated",
+) -> dict[str, Any]:
+    """Freeze the validated plan while keeping task.json as the live state."""
+    projection = plan_anchor_projection(data, task_dir)
+    digest = _plan_anchor_hash(projection)
+    revision = data.get("hermes_revision", 0)
+    next_revision = revision + 1 if isinstance(revision, int) and not isinstance(revision, bool) else 0
+    return {
+        "schema": PLAN_ANCHOR_SCHEMA,
+        "id": f"pa-{digest.removeprefix('sha256:')[:16]}",
+        "hash": digest,
+        "validated_at": now_utc(),
+        "origin": origin,
+        "source_revision": next_revision,
+        "projection": projection,
+    }
+
+
+def _plan_anchor_hash(projection: dict[str, Any]) -> str:
+    serialized = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _normalized_contract_list(value: Any) -> list[str]:
+    normalized = [_normalize_contract_text(item) for item in _string_list(value)]
+    return sorted(_dedupe([item for item in normalized if item]))
+
+
+def _normalize_contract_text(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _normalize_contract_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): _normalize_contract_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, list):
+        return [_normalize_contract_value(item) for item in value]
+    if isinstance(value, str):
+        return _normalize_contract_text(value)
+    return deepcopy(value)
+
+
+def _plan_document_hashes(
+    task_dir: Path | None,
+    *decision_refs: Any,
+) -> list[dict[str, Any]]:
+    if task_dir is None:
+        return []
+    task_root = task_dir.resolve()
+    refs: list[str] = list(PLAN_DOCUMENT_NAMES)
+    for decision_ref in decision_refs:
+        if isinstance(decision_ref, str) and decision_ref.strip():
+            refs.append(decision_ref.strip())
+    records: list[dict[str, Any]] = []
+    root = get_repo_root(task_dir).resolve()
+    for ref in _dedupe(refs):
+        bases = [task_root, root] if not ref.startswith(".trellis/") else [root]
+        resolved: Path | None = None
+        for base in bases:
+            candidate = (base / ref).resolve(strict=False)
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                resolved = candidate
+                break
+        if resolved is None:
+            if ref in PLAN_DOCUMENT_NAMES:
+                records.append({"path": ref, "status": "missing", "hash": None})
+            continue
+        try:
+            content = resolved.read_text(encoding="utf-8")
+            try:
+                path = resolved.relative_to(task_root).as_posix()
+            except ValueError:
+                path = resolved.relative_to(root).as_posix()
+        except (OSError, UnicodeDecodeError, ValueError):
+            records.append({"path": ref, "status": "unreadable", "hash": None})
+            continue
+        normalized = _normalize_plan_document(content)
+        records.append({
+            "path": path,
+            "status": "present",
+            "hash": "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+        })
+    return sorted(records, key=lambda item: str(item["path"]))
+
+
+def _normalize_plan_document(content: str) -> str:
+    lines = []
+    for raw in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.rstrip()
+        line = re.sub(r"^(\s*[-*+]\s*)\[[ xX]\]", r"\1[ ]", line)
+        lines.append(line)
+    return "\n".join(lines).strip() + "\n"
+
+
+def _plan_anchor_differences(expected: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    differences: list[str] = []
+    for field in (
+        "intent",
+        "in_scope",
+        "out_of_scope",
+        "definition_of_done",
+        "closure_mode",
+        "max_repair_count",
+        "research_route",
+        "research_change_fields",
+        "decision_ref",
+        "plan_change_ref",
+        "plan_documents",
+    ):
+        if expected.get(field) != current.get(field):
+            differences.append(field)
+    differences.extend(
+        _nested_contract_differences(
+            "constraints",
+            expected.get("constraints") or {},
+            current.get("constraints") or {},
+        )
+    )
+    differences.extend(
+        _nested_contract_differences(
+            "research_contract",
+            expected.get("research_contract") or {},
+            current.get("research_contract") or {},
+        )
+    )
+    expected_packages = {
+        str(item.get("id")): item
+        for item in expected.get("work_packages") or []
+        if isinstance(item, dict)
+    }
+    current_packages = {
+        str(item.get("id")): item
+        for item in current.get("work_packages") or []
+        if isinstance(item, dict)
+    }
+    if set(expected_packages) != set(current_packages):
+        differences.append("work_packages")
+    for package_id in sorted(set(expected_packages) & set(current_packages)):
+        for field in ("title", "outcome", "done_when", "evidence_required", "depends_on"):
+            if expected_packages[package_id].get(field) != current_packages[package_id].get(field):
+                differences.append(f"work_packages.{package_id}.{field}")
+    return _dedupe(differences)
+
+
+def _nested_contract_differences(prefix: str, expected: Any, current: Any) -> list[str]:
+    if isinstance(expected, dict) and isinstance(current, dict):
+        differences: list[str] = []
+        for key in sorted(set(expected) | set(current)):
+            child = f"{prefix}.{key}"
+            if key not in expected or key not in current:
+                differences.append(child)
+            else:
+                differences.extend(
+                    _nested_contract_differences(child, expected[key], current[key])
+                )
+        return differences
+    return [] if expected == current else [prefix]
+
+
+def _pending_plan_projection_errors(
+    task_dir: Path,
+    data: dict[str, Any],
+) -> list[str]:
+    pending = data.get(PENDING_PLAN_PROJECTION_FIELD)
+    if pending is None:
+        return []
+    if not isinstance(pending, dict):
+        return ["pending approved plan projection is invalid"]
+    differences = _plan_anchor_differences(
+        pending,
+        plan_anchor_projection(data, task_dir),
+    )
+    if not differences:
+        return []
+    return [
+        "unapproved changes after plan amendment: " + ", ".join(differences[:3])
+    ]
+
+
+def _pending_grill_projection_errors(
+    task_dir: Path,
+    data: dict[str, Any],
+    decision_ref: str,
+) -> list[str]:
+    pending = data.get(PENDING_PLAN_PROJECTION_FIELD)
+    if pending is None:
+        return []
+    if not isinstance(pending, dict):
+        return ["pending approved plan projection is invalid"]
+    candidate = deepcopy(data)
+    candidate["decision_ref"] = decision_ref
+    current = plan_anchor_projection(candidate, task_dir)
+    differences = _plan_anchor_differences(pending, current)
+    unexpected = [
+        item for item in differences if item not in {"decision_ref", "plan_documents"}
+    ]
+    if unexpected:
+        return [
+            "unapproved changes before research decision: "
+            + ", ".join(unexpected[:3])
+        ]
+    if "plan_documents" in differences:
+        expected_docs = {
+            str(item.get("path")): item
+            for item in pending.get("plan_documents") or []
+            if isinstance(item, dict)
+        }
+        current_docs = {
+            str(item.get("path")): item
+            for item in current.get("plan_documents") or []
+            if isinstance(item, dict)
+        }
+        changed_paths = {
+            path
+            for path in set(expected_docs) | set(current_docs)
+            if expected_docs.get(path) != current_docs.get(path)
+        }
+        allowed_path = _plan_reference_path(task_dir, decision_ref)
+        if allowed_path is None or changed_paths - {allowed_path}:
+            return [
+                "unapproved plan document changes before research decision: "
+                + ", ".join(sorted(changed_paths)[:3])
+            ]
+    return []
+
+
+def _set_pending_plan_projection(task_dir: Path, data: dict[str, Any]) -> None:
+    data[PENDING_PLAN_PROJECTION_FIELD] = plan_anchor_projection(data, task_dir)
+
+
+def _plan_reference_path(task_dir: Path, reference: str) -> str | None:
+    root = get_repo_root(task_dir).resolve()
+    task_root = task_dir.resolve()
+    bases = [task_root, root] if not reference.startswith(".trellis/") else [root]
+    for base in bases:
+        candidate = (base / reference).resolve(strict=False)
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            continue
+        if not candidate.is_file():
+            continue
+        try:
+            return candidate.relative_to(task_root).as_posix()
+        except ValueError:
+            try:
+                return candidate.relative_to(root).as_posix()
+            except ValueError:
+                return None
+    return None
+
+
+def _allowed_existing_drift_for_amend(field: str) -> set[str]:
+    if field == "plan_documents":
+        return {"plan_documents"}
+    parts = field.split(".")
+    if parts[0] == "work_packages" and len(parts) == 3:
+        return {field}
+    if parts[0] == "constraints" and len(parts) == 2:
+        return {field}
+    if len(parts) == 1 and field in {
+        "intent",
+        "in_scope",
+        "out_of_scope",
+        "definition_of_done",
+        "closure_mode",
+        "max_repair_count",
+    }:
+        return {field}
+    research_parts = _research_field_parts(field)
+    return {"research_contract." + ".".join(research_parts)} if research_parts else set()
+
+
+def _require_clean_plan_anchor(task_dir: Path, data: dict[str, Any]) -> None:
+    status = plan_anchor_status(data, task_dir)
+    if status["status"] == "clean":
+        return
+    if status["status"] == "missing":
+        raise ClosureError("validated plan anchor is missing; run closure.py validate before continuing")
+    detail = ", ".join(status["differences"][:3]) or "plan contract"
+    raise ClosureError(f"plan anchor drift detected ({detail}); record an approved closure.py amend")
+
+
+def _clear_plan_anchor_blockers(data: dict[str, Any]) -> None:
+    data["blockers"] = [
+        item
+        for item in _string_list(data.get("blockers"))
+        if not item.startswith(PLAN_DRIFT_BLOCKER_PREFIX)
+    ]
 
 
 def research_route(data: dict[str, Any]) -> str:
@@ -598,6 +1085,10 @@ def plan_closure(
     research_change_fields: list[str] | None = None,
 ) -> list[str]:
     old_phase = str(data.get("hermes_phase") or "planning")
+    if data.get(PENDING_PLAN_PROJECTION_FIELD) is not None:
+        raise ClosureError(
+            "an approved amendment is pending validation; do not re-plan it"
+        )
     if is_closure_task(data) and old_phase != "planning":
         raise ClosureError("validated or active plans must change through closure.py amend")
     ensure_closure_defaults(data, mode)
@@ -688,6 +1179,10 @@ def set_research_route(
     if route is None and research_change_fields is None and not clear_research_changes:
         raise ClosureError("set --route, --research-change, or --clear-research-changes")
     ensure_closure_defaults(data)
+    if data.get(PENDING_PLAN_PROJECTION_FIELD) is not None:
+        raise ClosureError(
+            "an approved amendment is pending validation; change the route through amend"
+        )
     if data.get("hermes_phase") != "planning":
         raise ClosureError("research route can only be marked during planning")
     if route is not None and route not in RESEARCH_ROUTES:
@@ -762,24 +1257,33 @@ def mark_grill_complete(
     normalized_ref, decision_errors = _validate_decision_ref(task_dir, decision_ref)
     if decision_errors:
         raise ClosureError("; ".join(decision_errors))
+    pending_errors = _pending_grill_projection_errors(task_dir, data, normalized_ref)
+    if pending_errors:
+        raise ClosureError("; ".join(pending_errors))
     data["grill_completed"] = True
     data["decision_ref"] = normalized_ref
     data["next_action"] = closure_next_action(data)
-    save_task(task_dir, data)
-    append_event(
+    if data.get(PENDING_PLAN_PROJECTION_FIELD) is not None:
+        _set_pending_plan_projection(task_dir, data)
+    _save_task_with_events(
         task_dir,
-        "grill_completed",
-        actor=actor,
-        old_state="pending",
-        new_state="complete",
-        reason="exploration grill completed",
-        extra={"decision_ref": normalized_ref},
+        data,
+        [{
+            "event_type": "grill_completed",
+            "actor": actor,
+            "old_state": "pending",
+            "new_state": "complete",
+            "reason": "exploration grill completed",
+            "extra": {"decision_ref": normalized_ref},
+        }],
     )
 
 
 def validate_closure(
     data: dict[str, Any],
     task_dir: Path | None = None,
+    *,
+    check_plan_anchor: bool = True,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -851,6 +1355,13 @@ def validate_closure(
         errors.append("definition_of_done is required")
     if _string_list(data.get("blockers")):
         errors.append("unresolved blockers must be resolved before validation")
+    if check_plan_anchor and phase != "planning":
+        anchor = plan_anchor_status(data, task_dir)
+        if anchor["status"] == "missing":
+            errors.append("validated plan anchor is missing; run closure.py validate")
+        elif anchor["status"] != "clean":
+            changed = ", ".join(anchor["differences"][:3]) or "plan contract"
+            errors.append(f"plan anchor drift detected: {changed}; use closure.py amend")
 
     raw_pins = data.get("context_pins")
     pins = _string_list(raw_pins)
@@ -990,24 +1501,53 @@ def validate_and_ready(
     ensure_closure_defaults(data)
     if data.get("closure_state") == "closed":
         return ["closed tasks must be reopened through closure.py plan"], []
-    errors, warnings = validate_closure(data, task_dir)
+    previous_anchor = plan_anchor_status(data, task_dir)
+    pending_present = data.get(PENDING_PLAN_PROJECTION_FIELD) is not None
+    pending_errors = _pending_plan_projection_errors(task_dir, data)
+    if previous_anchor["status"] == "invalid":
+        return ["plan anchor is invalid; restore it before validation"], []
+    if previous_anchor["status"] == "drifted" and not pending_present:
+        changed = ", ".join(previous_anchor["differences"][:3]) or "plan contract"
+        return [f"plan anchor drift detected: {changed}; use closure.py amend"], []
+    if pending_errors:
+        return pending_errors, []
+    errors, warnings = validate_closure(data, task_dir, check_plan_anchor=False)
     if errors:
         return errors, warnings
     old_phase = str(data.get("hermes_phase") or "planning")
+    anchor_created = old_phase == "planning" or previous_anchor["status"] == "missing"
+    if anchor_created:
+        data.pop(PENDING_PLAN_PROJECTION_FIELD, None)
+        data["plan_anchor"] = create_plan_anchor(data, task_dir)
+        _clear_plan_anchor_blockers(data)
     _refresh_ready_packages(data)
     data["hermes_phase"] = "ready"
     data["status"] = "in_progress"
     data["next_action"] = closure_next_action(data)
-    save_task(task_dir, data)
+    events: list[dict[str, Any]] = []
     if old_phase != "ready":
-        append_event(
-            task_dir,
-            "phase_changed",
-            actor=actor,
-            old_state=old_phase,
-            new_state="ready",
-            reason="closure plan validated",
-        )
+        events.append({
+            "event_type": "phase_changed",
+            "actor": actor,
+            "old_state": old_phase,
+            "new_state": "ready",
+            "reason": "closure plan validated",
+        })
+    if anchor_created:
+        anchor = data["plan_anchor"]
+        events.append({
+            "event_type": "plan_validated",
+            "actor": actor,
+            "old_state": previous_anchor["hash"] or "none",
+            "new_state": anchor["hash"],
+            "reason": "closure plan validated and anchored",
+            "extra": {
+                "plan_anchor_id": anchor["id"],
+                "source_revision": anchor["source_revision"],
+                "plan_anchor": anchor,
+            },
+        })
+    _save_task_with_events(task_dir, data, events)
     return [], warnings
 
 
@@ -1099,6 +1639,7 @@ def check_package(
     *,
     actor: str,
 ) -> dict[str, Any]:
+    _require_clean_plan_anchor(task_dir, data)
     resolved = package_id or str(data.get("current_work_package") or "")
     if not resolved:
         raise ClosureError("no current work package")
@@ -1139,6 +1680,7 @@ def complete_package(
     disposition: str = "done",
     reason: str = "",
 ) -> dict[str, Any]:
+    _require_clean_plan_anchor(task_dir, data)
     if disposition not in DISPOSED_PACKAGE_STATUSES:
         raise ClosureError("disposition must be done, deferred, or waived")
     resolved = package_id or str(data.get("current_work_package") or "")
@@ -1280,7 +1822,19 @@ def audit_closure(
 ) -> dict[str, Any]:
     gaps: list[dict[str, Any]] = []
     warnings: list[str] = []
-    errors, _ = validate_closure(data, task_dir)
+    anchor = plan_anchor_status(data, task_dir)
+    if anchor["status"] == "missing":
+        gaps.append(_gap(None, "validated plan anchor", "运行 closure.py validate 固定当前计划"))
+    elif anchor["status"] != "clean":
+        changed = ", ".join(anchor["differences"][:3]) or "plan contract"
+        gaps.append(
+            _gap(
+                None,
+                f"plan anchor drift: {changed}",
+                "记录经批准的 closure.py amend，再重新 validate",
+            )
+        )
+    errors, _ = validate_closure(data, task_dir, check_plan_anchor=False)
     for error in errors:
         gaps.append(_gap(None, error, "修正 task.json closure plan 后重新 validate"))
     packages = [item for item in data.get("work_packages") or [] if isinstance(item, dict)]
@@ -1516,6 +2070,9 @@ def repair_closure(
 ) -> dict[str, Any]:
     ensure_closure_defaults(data)
     before = audit_closure(task_dir, data, write_report=False)
+    anchor = plan_anchor_status(data, task_dir)
+    if anchor["status"] != "clean":
+        return before
     if before["status"] == "all_met":
         return before
     has_package_gap = any(gap.get("package") for gap in before.get("gaps") or [])
@@ -1572,6 +2129,7 @@ def amend_plan(
     actor: str,
     affected_packages: list[str] | None = None,
     approved_by: str | None = None,
+    decision_ref: str | None = None,
 ) -> dict[str, Any]:
     if not field or not reason.strip():
         raise ClosureError("field and change reason are required")
@@ -1585,11 +2143,51 @@ def amend_plan(
         (part for part in research_parts if part in RESEARCH_CHANGE_FIELDS),
         None,
     )
+    plan_document_change = field == "plan_documents"
+    if plan_document_change and new_value != "current":
+        raise ClosureError("plan_documents amendment value must be current")
     high_risk = (
         root_field in HIGH_RISK_FIELDS
         or risk_field in HIGH_RISK_FIELDS
         or research_change is not None
     )
+    anchor = plan_anchor_status(data, task_dir)
+    anchored = anchor["status"] != "missing"
+    pending_present = data.get(PENDING_PLAN_PROJECTION_FIELD) is not None
+    pending_errors = _pending_plan_projection_errors(task_dir, data)
+    if pending_errors:
+        raise ClosureError("; ".join(pending_errors))
+    if anchor["status"] == "invalid":
+        raise ClosureError("plan anchor is invalid; restore it before amending")
+    if anchor["status"] == "drifted" and not pending_present:
+        allowed_drift = _allowed_existing_drift_for_amend(field)
+        unexpected_drift = [
+            item for item in anchor["differences"] if item not in allowed_drift
+        ]
+        if unexpected_drift:
+            raise ClosureError(
+                "amendment contains unrelated plan drift: "
+                + ", ".join(unexpected_drift[:3])
+            )
+    acceptance_change = _is_acceptance_amendment(field)
+    requires_human_approval = high_risk or (
+        anchored and (acceptance_change or plan_document_change)
+    )
+    requires_decision_ref = anchored and (
+        high_risk or acceptance_change or plan_document_change
+    )
+    normalized_decision_ref: str | None = None
+    decision_errors: list[str] = []
+    if decision_ref:
+        normalized_decision_ref, decision_errors = _validate_decision_ref(
+            task_dir,
+            decision_ref,
+            require_plan_change_context=requires_decision_ref,
+        )
+    elif requires_decision_ref:
+        decision_errors = [
+            f"approved plan change requires --decision-ref: {field}"
+        ]
     old_phase = str(data.get("hermes_phase") or "planning")
     old_value = _read_change_value(data, field)
     incomplete_ids = [
@@ -1604,12 +2202,13 @@ def amend_plan(
         semantic_ids = [field.split(".", 2)[1]]
     affected_ids = _dedupe([*semantic_ids, *incomplete_ids])
     human_approved = str(approved_by or "").casefold() in {"human", "root", "human/root"}
+    approval_complete = human_approved and not decision_errors
     previous_route = research_route(data)
     previous_changes = _research_change_fields(data)
     requires_independent_task = (
-        research_change == "model_architecture" and human_approved
+        research_change == "model_architecture" and approval_complete
     )
-    applied = not high_risk or human_approved
+    applied = not requires_human_approval or approval_complete
     if requires_independent_task:
         applied = False
         data["research_route"] = "exploration"
@@ -1626,8 +2225,12 @@ def amend_plan(
             "complete its grill before validation."
         )
     elif applied:
-        _write_change_value(data, field, new_value)
+        if requires_decision_ref:
+            data["plan_change_ref"] = normalized_decision_ref
+        if not plan_document_change:
+            _write_change_value(data, field, new_value)
         _reset_incomplete_packages(data)
+        _clear_plan_anchor_blockers(data)
         data["closure_state"] = "open"
         data["hermes_phase"] = "planning"
         data["status"] = "planning"
@@ -1642,9 +2245,12 @@ def amend_plan(
         else:
             data["next_action"] = "Run closure.py validate after the plan amendment."
         approval_blocker = f"high-risk plan change requires human approval: {field}"
+        acceptance_blocker = f"approved plan change requires human approval: {field}"
+        decision_blocker = f"approved plan change requires decision record: {field}"
         data["blockers"] = [
             item for item in _string_list(data.get("blockers"))
-            if item != approval_blocker
+            if item not in {approval_blocker, acceptance_blocker, decision_blocker}
+            and item != f"approved plan change requires --decision-ref: {field}"
         ]
         if field == "closure_mode" and str(new_value) in CLOSURE_MODES:
             data["max_repair_count"] = default_repair_limit(str(new_value))
@@ -1653,35 +2259,54 @@ def amend_plan(
                 item for item in _string_list(data.get("blockers"))
                 if not item.startswith("repair limit reached")
             ]
+        if anchored:
+            _set_pending_plan_projection(task_dir, data)
     else:
-        blocker = f"high-risk plan change requires human approval: {field}"
-        data["blockers"] = _dedupe([*_string_list(data.get("blockers")), blocker])
+        blockers: list[str] = []
+        if requires_human_approval and not human_approved:
+            prefix = "high-risk" if high_risk else "approved"
+            blockers.append(f"{prefix} plan change requires human approval: {field}")
+        if decision_errors:
+            blockers.extend(decision_errors)
+        data["blockers"] = _dedupe([*_string_list(data.get("blockers")), *blockers])
         data["hermes_phase"] = "blocked"
         data["status"] = "in_progress"
-        data["next_action"] = f"Obtain human approval for {field} before applying the amendment."
-    save_task(task_dir, data)
-    append_event(
-        task_dir,
-        "plan_amended",
-        actor=actor,
-        old_state=json.dumps(old_value, ensure_ascii=False, separators=(",", ":")),
-        new_state=json.dumps(new_value, ensure_ascii=False, separators=(",", ":")),
-        reason=reason,
-        extra={
+        data["next_action"] = f"Record the decision evidence and obtain human approval for {field} before applying the amendment."
+    events: list[dict[str, Any]] = [{
+        "event_type": "plan_amended",
+        "actor": actor,
+        "old_state": json.dumps(old_value, ensure_ascii=False, separators=(",", ":")),
+        "new_state": json.dumps(new_value, ensure_ascii=False, separators=(",", ":")),
+        "reason": reason,
+        "extra": {
             "affected_packages": affected_ids,
             "field": field,
-            "approval_requirement": "human" if high_risk else "none",
+            "approval_requirement": "human" if requires_human_approval else "none",
             "approved_by": approved_by,
             "applied": applied,
             "research_change": research_change,
+            "decision_ref": normalized_decision_ref,
+            "acceptance_change": acceptance_change,
+            "plan_anchor_differences": anchor["differences"],
+            "previous_plan_anchor_id": anchor["id"],
+            "previous_plan_anchor_hash": anchor["hash"],
+            "proposed_plan_documents": (
+                _plan_document_hashes(task_dir, normalized_decision_ref)
+                if plan_document_change
+                else None
+            ),
+            "pending_projection_hash": (
+                _plan_anchor_hash(data[PENDING_PLAN_PROJECTION_FIELD])
+                if isinstance(data.get(PENDING_PLAN_PROJECTION_FIELD), dict)
+                else None
+            ),
         },
-    )
+    }]
     if requires_independent_task:
-        append_event(
-            task_dir,
-            "research_route_updated",
-            actor=actor,
-            old_state=json.dumps(
+        events.append({
+            "event_type": "research_route_updated",
+            "actor": actor,
+            "old_state": json.dumps(
                 {
                     "research_route": previous_route,
                     "research_change_fields": previous_changes,
@@ -1689,7 +2314,7 @@ def amend_plan(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ),
-            new_state=json.dumps(
+            "new_state": json.dumps(
                 {
                     "research_route": data["research_route"],
                     "research_change_fields": data["research_change_fields"],
@@ -1697,18 +2322,18 @@ def amend_plan(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ),
-            reason="model architecture change requires an independent exploration task",
-        )
+            "reason": "model architecture change requires an independent exploration task",
+        })
     new_phase = str(data.get("hermes_phase") or old_phase)
     if new_phase != old_phase:
-        append_event(
-            task_dir,
-            "phase_changed",
-            actor=actor,
-            old_state=old_phase,
-            new_state=new_phase,
-            reason=f"plan amendment: {field}",
-        )
+        events.append({
+            "event_type": "phase_changed",
+            "actor": actor,
+            "old_state": old_phase,
+            "new_state": new_phase,
+            "reason": f"plan amendment: {field}",
+        })
+    _save_task_with_events(task_dir, data, events)
     if not applied:
         write_handoff(task_dir, data, get_repo_root(task_dir))
     if requires_independent_task:
@@ -1716,8 +2341,11 @@ def amend_plan(
             "model architecture requires an independent exploration task; "
             "create a new task and plan it as exploration"
         )
-    if high_risk and not human_approved:
-        raise ClosureError(f"high-risk change {field} requires --approved-by human/root")
+    if requires_human_approval and not human_approved:
+        prefix = "high-risk change" if high_risk else "approved plan change"
+        raise ClosureError(f"{prefix} {field} requires --approved-by human/root")
+    if decision_errors:
+        raise ClosureError("; ".join(decision_errors))
     return {"field": field, "old_value": old_value, "new_value": new_value, "high_risk": high_risk}
 
 
@@ -1815,11 +2443,16 @@ def build_capsule(task_dir: Path, data: dict[str, Any], root: Path | None = None
     excluded = _compact_list(_string_list(data.get("out_of_scope")), 2)
     blockers = _compact_list(_string_list(data.get("blockers")), 2)
     constraints = closure_constraints(data)
+    anchor = plan_anchor_status(data, task_dir)
+    anchor_label = anchor["id"] or "unvalidated"
+    anchor_state = anchor["status"]
     lines = [
         f"Task: {data.get('id') or task_dir.name} | {data.get('title') or task_dir.name}",
         f"Intent: {_clip(str(data.get('intent') or data.get('description') or ''), 180)}",
         f"Scope: {scope or '-'} | Out: {excluded or '-'}",
         f"Mode/Phase: {data.get('closure_mode', 'lean')} / {data.get('hermes_phase', 'planning')}",
+        f"Plan anchor: {anchor_label} / {anchor_state}",
+        "Definition: " + _compact_list(_string_list(data.get("definition_of_done")), 2, 220),
         research_route_summary(data),
         "Route rule: " + research_route_rule(data),
         f"Verify: {constraints['validation_level']} | Excluded platforms: {_compact_list(constraints['excluded_platforms'], 2) or '-'}",
@@ -1851,6 +2484,7 @@ def write_handoff(task_dir: Path, data: dict[str, Any], root: Path | None = None
     ])
     changed, integrity_warnings = _task_changed_file_records(task_dir, data)
     failed_attempts = _recent_event_reasons(task_dir, {"package_blocked", "repair_started"})
+    anchor = plan_anchor_status(data, task_dir)
     content = "\n".join(
         [
             "# Task Handoff",
@@ -1860,6 +2494,12 @@ def write_handoff(task_dir: Path, data: dict[str, Any], root: Path | None = None
             "",
             "## Current Goal",
             str(data.get("intent") or data.get("title") or "-"),
+            "",
+            "## Plan Anchor",
+            f"{anchor['id'] or '-'} ({anchor['status']})",
+            "",
+            "## Definition of Done",
+            _markdown_items(_string_list(data.get("definition_of_done"))),
             "",
             "## Current Phase",
             str(data.get("hermes_phase") or "-"),
@@ -2142,6 +2782,10 @@ def _next_package_action(data: dict[str, Any]) -> str:
 def closure_next_action(data: dict[str, Any]) -> str:
     """Return the one valid next action for the authoritative Hermes phase."""
     phase = str(data.get("hermes_phase") or "planning")
+    if phase != "planning":
+        anchor = plan_anchor_status(data)
+        if anchor["status"] in {"drifted", "invalid"}:
+            return "Plan anchor drift detected; record an approved closure.py amend before continuing."
     if phase == "planning":
         if research_route(data) == "exploration":
             if not _research_change_fields(data):
@@ -2270,6 +2914,8 @@ def _validate_amend_field(data: dict[str, Any], field: str) -> None:
     parts = field.split(".")
     if any(not part for part in parts):
         raise ClosureError("amend field path is invalid")
+    if field == "plan_documents":
+        return
     if parts[0] == "work_packages":
         if len(parts) != 3 or parts[2] not in AMENDABLE_PACKAGE_FIELDS:
             raise ClosureError("only package title, outcome, done_when, evidence_required, or depends_on may be amended")
@@ -2283,6 +2929,17 @@ def _validate_amend_field(data: dict[str, Any], field: str) -> None:
         return
     if not _research_field_parts(field):
         raise ClosureError("research amend field path is invalid")
+
+
+def _is_acceptance_amendment(field: str) -> bool:
+    if field in {"intent", "definition_of_done"}:
+        return True
+    parts = field.split(".")
+    return (
+        len(parts) == 3
+        and parts[0] == "work_packages"
+        and parts[2] in {"outcome", "done_when", "evidence_required"}
+    )
 
 
 def _research_field_parts(field: str) -> list[str]:
@@ -2348,6 +3005,8 @@ def _context_refs(task_dir: Path, data: dict[str, Any], root: Path) -> list[str]
 def _validate_decision_ref(
     task_dir: Path,
     reference: str,
+    *,
+    require_plan_change_context: bool = False,
 ) -> tuple[str, list[str]]:
     normalized = reference.replace("\\", "/").strip()
     if (
@@ -2378,22 +3037,32 @@ def _validate_decision_ref(
     except (OSError, UnicodeDecodeError):
         return normalized, [f"decision_ref is not readable text: {normalized}"]
 
+    required = (
+        PLAN_CHANGE_DECISION_SECTION_HEADINGS
+        if require_plan_change_context
+        else {
+            key: value
+            for key, value in DECISION_SECTION_HEADINGS.items()
+            if key in {"decision", "rationale", "evidence", "alternatives", "failure conditions"}
+        }
+    )
+    required_sections = set(required.values())
     headings = list(re.finditer(r"(?mi)^#{1,6}\s+(.+?)\s*$", content))
     present: set[str] = set()
     empty: list[str] = []
     for index, match in enumerate(headings):
         key = match.group(1).strip().casefold()
         canonical = DECISION_SECTION_HEADINGS.get(key)
-        if canonical is None:
+        if canonical is None or canonical not in required_sections:
             continue
-        present.add(key)
+        present.add(canonical)
         end = headings[index + 1].start() if index + 1 < len(headings) else len(content)
         if not content[match.end():end].strip():
             empty.append(canonical)
     missing = [
         canonical
-        for key, canonical in DECISION_SECTION_HEADINGS.items()
-        if key not in present
+        for canonical in required.values()
+        if canonical not in present
     ]
     errors: list[str] = []
     if missing:
