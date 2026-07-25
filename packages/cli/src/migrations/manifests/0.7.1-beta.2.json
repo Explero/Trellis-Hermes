@@ -1,0 +1,9 @@
+{
+  "version": "0.7.1-beta.2",
+  "description": "强化默认任务生命周期、方案锚点、人工批准可见性和紧凑只读时间线。",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**任务闭环与方案防偏移：**\n- feat(lifecycle): 默认启用轻量任务生命周期，要求任务先规划、执行、验证，再关闭和归档。\n- feat(anchors): 在任务状态中保存已确认方案锚点和修订号，检测执行过程中的计划偏移与过期派发。\n- feat(approval): 高风险计划变更进入待批准状态，并在状态、审计和关闭结果中显示未决批准。\n- feat(timeline): 提供紧凑只读时间线，按尾部有限读取事件，避免重复注入完整历史。\n- fix(closure): 关闭流程采用先校验后提交，失败时不留下 completed 或 closed 的部分状态。\n- fix(gates): 未处置工作包、未解决阻塞或未批准变更时拒绝提前关闭。\n\n**兼容性：**\n- 旧 closure 任务按需补齐可选生命周期字段。\n- 旧版非 closure 任务继续使用原 Trellis 行为。",
+  "migrations": [],
+  "notes": "运行 research-trellis update 更新生命周期脚本、hooks、工作流和文档模板。该版本不引入新的角色、状态机、数据库或隔离运行环境。"
+}
