@@ -325,10 +325,24 @@ def _closure_turn_context(root: Path, input_data: dict) -> tuple[str, str | None
             research_route_summary,
             skill_route_guidance,
         )
+        from common.lifecycle import reconcile_task_lifecycle  # type: ignore[import-not-found]
     except Exception:
         return None
     if not isinstance(data, dict) or not is_closure_task(data):
         return None
+    try:
+        reconcile_task_lifecycle(
+            task_dir,
+            data,
+            root=root,
+            actor=f"hook/{_detect_platform(input_data) or 'unknown'}",
+            reason="user prompt lifecycle check",
+            initialize_legacy_anchor=False,
+        )
+    except Exception:
+        # Per-turn context injection must remain available even when a damaged
+        # task requires explicit repair through the closure CLI.
+        pass
     task_id = str(data.get("id") or task_dir.name)
     revision = data.get("hermes_revision", 0)
     phase = str(data.get("hermes_phase") or "planning")

@@ -6,7 +6,7 @@
 
 ## 适用范围
 
-适用于 `0.7.1-beta.1`（测试版）。
+适用于 `0.7.1-beta.2`（测试版）。
 
 ## 前置条件
 
@@ -58,6 +58,7 @@ python3 ./.trellis/scripts/closure.py --help
 python3 ./.trellis/scripts/closure.py plan --task "$TASK"
 python3 ./.trellis/scripts/closure.py validate --task "$TASK"
 python3 ./.trellis/scripts/closure.py status --task "$TASK"
+python3 ./.trellis/scripts/closure.py timeline --task "$TASK"
 python3 ./.trellis/scripts/closure.py next --task "$TASK"
 python3 ./.trellis/scripts/closure.py capsule --task "$TASK"
 python3 ./.trellis/scripts/closure.py package-start --task "$TASK"
@@ -100,6 +101,8 @@ python3 ./.trellis/scripts/hermes/dispatch.py list --task "$TASK"
 python3 ./.trellis/scripts/hermes/dispatch.py status --task "$TASK" --job-id <job>
 ```
 
+`status --json`（状态 JSON）会显示尚未满足的人工批准与决策记录条件。`timeline`（时间线）只从任务事件和派发审计末尾读取默认最近 12 条短摘要，不修改任务状态，也不显示原始日志、完整差异或聊天内容。
+
 `create`（创建）会同时生成派发文件和任务卡；`validate`（校验）检查修订号与边界；`show`（显示）默认不读取 raw trace（原始跟踪）；`run`（运行）在当前项目工作区使用紧凑派发协议；`apply`（应用）保存原始结果后只写入净化结果并更新 `next_action`（下一动作）。
 
 高风险入口包括 `research-trellis init --force`（强制初始化）、`research-trellis update --force`（强制更新）、`research-trellis uninstall --yes`（确认卸载）、`research-trellis channel rm`（删除频道）、高风险 `closure.py amend`（计划变更）和 `task.py archive`（归档任务，默认可能提交）。
@@ -115,7 +118,7 @@ python3 ./.trellis/scripts/hermes/dispatch.py status --task "$TASK" --job-id <jo
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.1`（测试版）。
+- 版本：`0.7.1-beta.2`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`rg -n -m 1 "\.command\(|task.py|hermes/" packages/cli/src/cli packages/cli/src/templates/trellis/scripts`（常用入口核对）。
 - 结果：本页列出的主命令、任务脚本和科研脚本入口均可定位。

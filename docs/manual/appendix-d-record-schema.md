@@ -28,6 +28,8 @@
 | `human_approval`（人工批准） | `type,id,timestamp,claim_id,approver,decision,notes` |
 | `plan_change`（计划变更） | `type,id,timestamp,plan_ref,change_summary,reason,requested_by,decision_state,evidence_refs,supersedes` |
 
+`hermes/task-events.jsonl`（任务事件记录）还包含 `phase_changed`（阶段变化）、`plan_validated`（计划已校验）、`plan_anchor_initialized`（计划锚点已初始化）、`plan_drift_detected`（计划漂移已发现）、`package_started`（工作包启动）、`package_completed`（工作包完成）、`package_blocked`（工作包阻塞）、`lifecycle_reconciled`（生命周期校正）、`task_closed`（任务关闭）和 `task_archived`（任务归档）。`plan_validated`（计划已校验）保存当次完整计划锚点，包括方案字段和方案契约部分的文件哈希；后续重新校验会追加新事件，不覆盖旧方案。生命周期校正事件额外记录实际变化字段和发现的不一致；没有状态变化时不会追加事件。
+
 正式角色还有两种 JSON 文件，不是 `JSONL`（逐行 JSON）：
 
 | 文件 | 关键字段 |
@@ -60,7 +62,7 @@ python3 ./.trellis/scripts/hermes/validate.py --task "$TASK" --kind claim
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.1`（测试版）。
+- 版本：`0.7.1-beta.2`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`rg -n -m 1 "REQUIRED_FIELDS|PLAN_CHANGE_DECISION_STATES" packages/cli/src/templates/trellis/scripts/hermes/runtime.py`（记录结构核对）。
 - 结果：必填字段表和计划变更决定值与运行时定义一致；`recordbus.md`（记录总线说明）已标为全局协议路径。

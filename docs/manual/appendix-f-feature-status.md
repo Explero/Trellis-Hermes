@@ -6,7 +6,7 @@
 
 ## 适用范围
 
-适用于 `0.7.1-beta.1`（测试版），后续版本应重新核对。
+适用于 `0.7.1-beta.2`（测试版），后续版本应重新核对。
 
 ## 前置条件
 
@@ -20,6 +20,7 @@
 | 项目初始化闭环 | 已实现、实验性 | 区分空仓库与已有项目；事实索引只提供读取路径，不自动提取或确认项目事实 |
 | 任务、规范、上下文清单 | 已实现 | 规划质量仍需人工审阅 |
 | Lean Research Closure | 已实现、实验性 | 默认 1–4 个工作包；自动候选仍需人工审阅 |
+| 默认任务生命周期协调 | 已实现、实验性 | 幂等修复派生状态并记录事件；不接受证据、不完成工作包、不批准主张、不自动关闭任务 |
 | Task Capsule 与条件式 Handoff | 已实现 | 平台没有主会话 hook 时需手动调用 |
 | 五角色与 Profile | 已实现、实验性 | 正式平台代理模板当前只提供 Claude Code 和 Codex；旧任务卡可兼容读取 |
 | Agent Context Firewall | 已实现、实验性 | Claude 支持派发替换与结果净化；Codex 支持写入、命令和结束门禁，子代理输入仍依赖协议 |
@@ -69,7 +70,7 @@
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.1`（测试版）。
+- 版本：`0.7.1-beta.2`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`node packages/cli/scripts/release-preflight.js check-licenses`（许可证元数据与权利说明一致性检查）；`rg -n -m 1 "COPYRIGHT|LICENSE|files" packages/cli/package.json packages/core/package.json packages/cli/scripts/release-preflight.js`（打包权利文件核对）。
 - 结果：项目和两个包的 `SPDX`（许可证标识）均为 `AGPL-3.0-or-later`（AGPL 第 3 版或任何后续版本）；两个包均声明 `LICENSE`（许可证）和 `COPYRIGHT`（版权声明），发布预检也将其列为必需文件。

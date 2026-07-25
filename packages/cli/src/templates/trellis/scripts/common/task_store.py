@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -53,7 +54,8 @@ from .task_utils import (
     resolve_task_dir,
     run_task_hooks,
 )
-from .closure import closure_defaults, is_closure_task
+from .closure import ClosureError, append_event, closure_defaults, is_closure_task, plan_anchor_status
+from .lifecycle import reconcile_task_lifecycle
 
 
 # =============================================================================
@@ -94,6 +96,10 @@ def _closure_archive_errors(task_dir: Path, data: dict[str, object]) -> list[str
         errors.append("task status is not completed")
     if data.get("current_work_package") is not None:
         errors.append("a work package is still current")
+    if data.get("plan_anchor") is not None:
+        anchor = plan_anchor_status(data, task_dir)
+        if anchor["status"] != "clean":
+            errors.append(f"plan anchor is {anchor['status']}")
     packages = data.get("work_packages")
     if not isinstance(packages, list) or any(
         not isinstance(item, dict) or item.get("status") not in {"done", "deferred", "waived"}
@@ -367,6 +373,13 @@ def cmd_create(args: argparse.Namespace) -> int:
     # Output relative path for script chaining
     print(f"{DIR_WORKFLOW}/{DIR_TASKS}/{dir_name}")
 
+    reconcile_task_lifecycle(
+        task_dir,
+        task_data,
+        root=repo_root,
+        actor=creator,
+        reason="task.py create",
+    )
     run_task_hooks("after_create", task_json_path, repo_root)
     return 0
 
@@ -400,6 +413,10 @@ def cmd_archive(args: argparse.Namespace) -> int:
 
     dir_name = task_dir.name
     task_json_path = task_dir / FILE_TASK_JSON
+    try:
+        session_task_ref = task_dir.relative_to(repo_root).as_posix()
+    except ValueError:
+        session_task_ref = str(task_dir)
 
     # Update status before archiving
     today = datetime.now().strftime("%Y-%m-%d")
@@ -410,6 +427,13 @@ def cmd_archive(args: argparse.Namespace) -> int:
         data = read_json(task_json_path)
         if data:
             if is_closure_task(data):
+                reconcile_task_lifecycle(
+                    task_dir,
+                    data,
+                    root=repo_root,
+                    actor=get_developer(repo_root) or "hermes/task",
+                    reason="task.py archive",
+                )
                 closure_errors = _closure_archive_errors(task_dir, data)
                 if closure_errors:
                     print(
@@ -452,16 +476,54 @@ def cmd_archive(args: argparse.Namespace) -> int:
                                 write_json(child_json, child_data)
                                 modified_children.append(child_dir_path.name)
 
-    # Clear any session that still points at this task before the path moves.
-    from .active_task import clear_task_from_sessions
-    clear_task_from_sessions(str(task_dir), repo_root)
-
     # Archive
     result = archive_task_complete(task_dir, repo_root)
     if "archived_to" in result:
         archive_dest = Path(result["archived_to"])
         year_month = archive_dest.parent.name
         print(colored(f"Archived: {dir_name} -> archive/{year_month}/", Colors.GREEN), file=sys.stderr)
+
+        archived_json = archive_dest / FILE_TASK_JSON
+        try:
+            append_event(
+                archive_dest,
+                "task_archived",
+                actor=get_developer(repo_root) or "hermes/task",
+                old_state="closed",
+                new_state="archived",
+                reason="task.py archive",
+            )
+        except ClosureError as exc:
+            try:
+                shutil.move(str(archive_dest), str(task_dir))
+            except (OSError, shutil.Error) as rollback_exc:
+                print(
+                    colored(
+                        "Error: archive event was not recorded and archive rollback failed: "
+                        f"{rollback_exc}",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    colored(
+                        "Error: archive event was not recorded; task was restored to its active location: "
+                        f"{exc}",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+            return 1
+
+        # Only clear session pointers after the task and its archive record
+        # have both been persisted. A failed archive leaves the active task intact.
+        from .active_task import clear_task_from_sessions
+        clear_task_from_sessions(session_task_ref, repo_root)
+        # Existing session files may contain either the canonical relative
+        # path or the older short task name. Once the directory is archived,
+        # the latter can no longer resolve to its former active location.
+        clear_task_from_sessions(dir_name, repo_root)
 
         # Auto-commit unless --no-commit
         if not getattr(args, "no_commit", False):
@@ -471,7 +533,6 @@ def cmd_archive(args: argparse.Namespace) -> int:
         print(f"{DIR_WORKFLOW}/{DIR_TASKS}/{DIR_ARCHIVE}/{year_month}/{dir_name}")
 
         # Run hooks with the archived path
-        archived_json = archive_dest / FILE_TASK_JSON
         run_task_hooks("after_archive", archived_json, repo_root)
         return 0
 

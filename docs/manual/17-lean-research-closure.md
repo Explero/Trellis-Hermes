@@ -51,6 +51,45 @@ python3 ./.trellis/scripts/task.py archive "$TASK" --no-commit
 
 `task.json`（任务状态）是当前状态的唯一事实源。每次 Closure 语义写入都会原子替换文件并递增 `hermes_revision`（Hermes 修订号）。阶段和工作包状态只能通过命令变更；对话里说“已经完成”不会把任务改成 `completed`（已完成）。
 
+## 默认生命周期协调
+
+内置任务生命周期协调默认启用。任务创建、启动、Closure 命令、每轮任务续接、子代理返回、会话结束检查和归档都会读取同一份 `task.json`，并只修复能够从现有状态确定的偏差，例如：
+
+- 原版任务状态与 Hermes 阶段映射不一致；
+- 当前工作包引用不存在，或遗漏了唯一处于运行、审核、阻塞状态的工作包；
+- 派发失败已阻塞工作包，但任务阶段尚未同步；
+- 下一动作为空，或因结构修复需要重新计算；
+- 关闭标记只写入了一半。
+
+协调器重复运行不会重复写事件或递增修订号。发生实际修复时，才写入 `lifecycle_reconciled`（生命周期已校正）事件。归档成功后写入 `task_archived`（任务已归档）事件。
+
+生命周期协调不会接受证据、处置工作包、批准主张或关闭任务。`runner`（运行代理）成功仍只代表运行结束；工作包必须经过 `package-check`（工作包检查）和 `package-done`（工作包处置），任务必须经过 `audit`（审计）和 `close`（关闭）。这样可以修复“模型忘记同步状态”，但不会把不完整结果误判为完成。
+
+需要诊断时可以在 `.trellis/config.yaml` 中设置 `task_lifecycle.enabled: false`，或临时设置 `TRELLIS_TASK_LIFECYCLE=0`（关闭内置任务生命周期协调）。自定义 Shell 生命周期钩子仍默认留空。
+
+## 计划锚点与方案漂移
+
+每次 `validate`（校验）成功都会在 `task.json`（任务状态）生成 `plan_anchor`（计划锚点）。它固定当时的 intent（目标）、范围、完成定义、工作包结果与验收、证据要求、研究路线、关键约束，以及 `prd.md`（需求文档）、`design.md`（设计方案）、`implement.md`（实施计划）中方案契约部分和当前决策记录的哈希。`Notes`（说明）、`Progress`（进度）、`Experiment Log`（实验记录）等专门章节用于追加执行记录，不会改变锚点；其他方案正文仍受保护。完整锚点还随 `plan_validated`（计划已校验）事件追加保存，因此重新校验不会抹掉旧方案。它不是第二份当前状态；当前状态仍以 `task.json` 为准，锚点只是“哪一版方案得到批准”的基线。
+
+已有的 Hermes 任务若已在 ready、running、review 或 blocked 阶段但没有锚点，首次生命周期续接会生成一次 `legacy_migration`（旧任务迁移）锚点并记录事件；原版非 Hermes 任务不受影响。
+
+在 ready、running 或 review 阶段，如果这些内容被直接改动，生命周期协调会写入 `plan_drift_detected`（计划漂移已发现）事件并进入 `blocked`（阻塞）。`package-check`（工作包检查）、`package-done`（工作包处置）、正式 agent 派发、`audit`（审计）、`close`（关闭）都会拒绝继续。这样“当前报错所以换一个方案”的判断不会悄悄替换原计划。
+
+遇到困难时先在原计划内复现和定位；有限 repair（修复）仍只处理审计缺口。需要改变目标、完成定义、工作包 outcome（结果）、`done_when`（完成条件）、证据要求、范围、研究协议或方案正文时，使用 `amend`（计划变更）。方案文件先修改，再用 `amend --field plan_documents --value current`（接受当前方案文件）确认这一版。已经校验的验收、研究协议和方案文件变化必须同时提供人工批准与 `decision_ref`（决策记录引用）；记录必须有 `Decision`（决定）、`Rationale`（理由）、`Evidence`（证据）、`Original Commitment`（原承诺）、`Failure Evidence`（失败证据）、`Failed Attempts`（已尝试路径）、`Alternatives`（备选方案）和 `Failure Conditions`（失效条件）。完成变更后任务回到 planning，再次 `validate` 才会生成新锚点。
+
+模型架构、新假设、数据、切分、预处理、指标、基线或主张范围变化属于探索性研究；其中模型架构变化必须创建独立探索任务，不会覆盖旧任务结果。旧任务应明确保留为完成、延期、阻塞或失败，而不是把新路线写成原方案已经完成。
+
+## 状态可见性与回放
+
+`status --json`（状态 JSON）会从最新未应用的 `plan_amended`（计划变更）事件显示待处理事项：变更字段、当前 `hermes_revision`（Hermes 修订号）、仍缺少的人工批准或决策记录，以及恢复条件。它不会把聊天中的“已同意”当作批准。
+
+```bash
+python3 ./.trellis/scripts/closure.py status --task "$TASK" --json
+python3 ./.trellis/scripts/closure.py timeline --task "$TASK"
+```
+
+`timeline`（时间线）只汇总 `task-events.jsonl`（任务事件记录）和 `dispatch_audit.jsonl`（派发审计记录）末尾的最近 12 条短摘要。它不运行生命周期校正、不修改 `task.json`（任务状态）或事件记录；用于快速回看当前任务如何进入此状态，不读取原始终端日志、完整差异、搜索过程或聊天内容。
+
 ## Task Capsule
 
 `capsule`（紧凑上下文）默认控制在约 500–1000 个字符，包含任务目标、范围、模式、阶段、当前工作包、完成条件、下一动作、阻塞项和最多 3 个相关引用。
@@ -132,13 +171,15 @@ python3 ./.trellis/scripts/closure.py validate --task "$TASK"
 
 ## 计划变更
 
-低风险变更直接更新 `task.json` 并记录 `plan_amended`（计划已修改）事件：
+尚未 `validate`（校验）的 planning（规划）任务可以记录低风险变更；已经校验的验收变化必须使用人工批准和决策记录：
 
 ```bash
 python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
   --field work_packages.WP2.done_when \
   --value '["固定测试通过"]' \
-  --reason "验收条件需要可执行"
+  --reason "验收条件需要可执行" \
+  --approved-by 'human/root' \
+  --decision-ref design.md
 ```
 
 高风险研究契约变更必须显式记录人工批准：
@@ -160,6 +201,8 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 有活动 closure 任务时，主代理的每次用户请求都会收到一条紧凑续接提示：当前阶段、当前工作包、下一动作和 `task.json`（任务状态）路径。新生成的交接会记录任务修订号；只有修订号仍匹配时，恢复提示才会给出 `HANDOFF.md`（交接摘要）路径。旧格式或过期交接只显示警告，任务状态仍以 `task.json` 为准。交接文件全文不会自动注入，也不会默认传给子代理；`task.py finish`（结束会话）只清除会话指针，不会隐式生成交接。
 
 上下文采用渐进披露：首次进入任务或任务修订变化时，才注入不超过约 1000 字符的 `Task Capsule`（任务胶囊）；后续请求只保留短续接提示。项目背景、研究方案、约束、任务详情和历史记录只提供文件路径，由主代理按当前请求读取直接相关的一个文件，不默认预读全部内容。
+
+在 `compact`（压缩）或 `clear`（清空）后，共享 hook 会再次注入当前 Task Capsule 和短续接提示。交接摘要只在修订号匹配时给出文件路径；其正文、完整需求文档和历史聊天不会自动重新注入，因此恢复时先以当前 `task.json`（任务状态）为准。
 
 ## 常见失败
 
@@ -186,7 +229,7 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.1`（测试版）。
+- 版本：`0.7.1-beta.2`（测试版）。
 - 命令：closure CLI 集成测试、共享 hook 测试、核心 task schema 测试和场景 smoke test（冒烟测试）。
 - 结果：适度拆解、修订号、派发过期、结果净化、模式心跳、有限 repair、关闭和归档兼容均有自动化覆盖。
 - 未验证项：自动候选工作包的科研语义仍需任务负责人审阅；人工审批身份真实性由外部流程保证。

@@ -88,7 +88,7 @@ python3 ./.trellis/scripts/closure.py grill --task "$TASK" --complete \
   --decision-ref design.md
 ```
 
-引用必须位于仓库或当前任务内。记录至少包含 `Decision`（决定）、`Rationale`（理由）、`Evidence`（证据）、`Alternatives`（备选方案）和 `Failure Conditions`（失效条件）。事件和 Task Capsule（任务胶囊）只显示引用，不加载正文。旧任务已有 `grill_completed=true`（已完成讨论）但没有引用时继续运行并给出警告；研究协议再次修改后必须重新记录。普通 delivery（确定性交付）和 execution（冻结协议执行）没有这一门禁。
+引用必须位于仓库或当前任务内。讨论记录至少包含 `Decision`（决定）、`Rationale`（理由）、`Evidence`（证据）、`Alternatives`（备选方案）和 `Failure Conditions`（失效条件）。已经校验计划的 `amend`（计划变更）还必须补充 `Original Commitment`（原承诺）、`Failure Evidence`（失败证据）和 `Failed Attempts`（已尝试路径），避免把新方案写成原方案自然完成。事件和 Task Capsule（任务胶囊）只显示引用，不加载正文。旧任务已有 `grill_completed=true`（已完成讨论）但没有引用时继续运行并给出警告；研究协议再次修改后必须重新记录。普通 delivery（确定性交付）和 execution（冻结协议执行）没有这一门禁。
 
 ## 预期结果
 
@@ -104,7 +104,7 @@ python3 ./.trellis/scripts/closure.py grill --task "$TASK" --complete \
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.1`（测试版）。
+- 版本：`0.7.1-beta.2`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`rg -n "plan_change|decision_state|supersedes" packages/cli/src/templates/trellis/scripts/hermes packages/cli/test/templates/hermes-runtime.test.ts`（变更协议核对）。
 - 结果：提出、审阅、接受或拒绝、替代和校验流程已补全，并明示了结构校验边界。

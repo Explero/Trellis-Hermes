@@ -208,6 +208,15 @@ function writeDecisionRecord(
       "## Evidence",
       "Repository evidence supports this bounded choice.",
       "",
+      "## Original Commitment",
+      "Preserve the validated task intent and acceptance contract.",
+      "",
+      "## Failure Evidence",
+      "The recorded audit gap or failed validation shows why the previous plan cannot continue unchanged.",
+      "",
+      "## Failed Attempts",
+      "The bounded repair was attempted before proposing this amendment.",
+      "",
       "## Alternatives",
       "Keep the previous protocol.",
       "",
@@ -301,7 +310,8 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(
       run(root, "grill", "--complete", "--decision-ref", decisionRef).status,
     ).toBe(0);
-    expect(run(root, "validate").status).toBe(0);
+    const revalidated = run(root, "validate");
+    expect(revalidated.status, revalidated.stderr).toBe(0);
     const capsule = run(root, "capsule");
     expect(capsule.stdout).toContain("Route: exploration");
     expect(capsule.stdout).toContain("Research changes: model_architecture");
@@ -488,6 +498,306 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     const capsule = run(root, "capsule");
     expect(capsule.status).toBe(0);
     expect(capsule.stdout).toContain("Refs: .trellis/spec/guides/index.md");
+  });
+
+  it("anchors a validated plan and exposes the contract in the capsule", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const anchored = readTask(taskDir) as TestTask & {
+      plan_anchor: { id: string; hash: string; projection: Record<string, unknown> };
+    };
+    expect(anchored.plan_anchor.id).toMatch(/^pa-/);
+    expect(anchored.plan_anchor.projection.definition_of_done).toEqual(["Artifact exists"]);
+    expect(run(root, "capsule").stdout).toContain("Plan anchor:");
+    expect(run(root, "capsule").stdout).toContain("Definition: Artifact exists");
+    const events = fs.readFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      "utf-8",
+    );
+    expect(events).toContain('"event_type":"plan_validated"');
+  });
+
+  it("blocks unrecorded plan drift before package review or closure", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    const mutated = readTask(taskDir);
+    mutated.work_packages[0].done_when = ["Only a file exists"];
+    writeTask(taskDir, mutated);
+
+    const result = run(root, "package-check");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("plan anchor drift detected");
+    expect(readTask(taskDir).hermes_phase).toBe("blocked");
+    const events = fs.readFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      "utf-8",
+    );
+    expect(events).toContain('"event_type":"plan_drift_detected"');
+  });
+
+  it("blocks direct changes to validated plan documents", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Original scope.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    fs.writeFileSync(
+      prdPath,
+      fs.readFileSync(prdPath, "utf-8").replace("- Original scope.", "- Unapproved scope change."),
+      "utf-8",
+    );
+
+    const result = run(root, "package-check");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("plan anchor drift detected");
+    expect(result.stderr).toContain("plan_documents");
+    expect(readTask(taskDir).hermes_phase).toBe("blocked");
+  });
+
+  it("allows execution notes without changing the plan anchor", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Fixed scope.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    fs.appendFileSync(
+      prdPath,
+      "\n### Bounded run\n\nObserved during execution: the first bounded run completed.\n",
+    );
+
+    const result = run(root, "package-check");
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("blocks direct changes to the validated research contract", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    const mutated = readTask(taskDir);
+    mutated.meta.research_contract = { dataset: "unapproved-dataset" };
+    writeTask(taskDir, mutated);
+
+    const result = run(root, "package-check");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("research_contract.dataset");
+    expect(readTask(taskDir).hermes_phase).toBe("blocked");
+  });
+
+  it("allows implementation checklist progress without changing the plan anchor", () => {
+    fs.writeFileSync(
+      path.join(taskDir, "implement.md"),
+      "# Implementation\n\n- [ ] Run the bounded implementation.\n",
+      "utf-8",
+    );
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    fs.writeFileSync(
+      path.join(taskDir, "implement.md"),
+      "# Implementation\n\n- [x] Run the bounded implementation.\n",
+      "utf-8",
+    );
+
+    const result = run(root, "package-check");
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("records an approved plan-document amendment and preserves anchor history", () => {
+    const prdPath = path.join(taskDir, "prd.md");
+    fs.writeFileSync(
+      prdPath,
+      "# PRD\n\n## Requirements\n\n- Original acceptance.\n\n## Notes\n\n- Execution notes.\n",
+      "utf-8",
+    );
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const before = readTask(taskDir) as TestTask & { plan_anchor: { hash: string } };
+    fs.writeFileSync(
+      prdPath,
+      fs.readFileSync(prdPath, "utf-8").replace("- Original acceptance.", "- Approved acceptance clarification."),
+      "utf-8",
+    );
+    const decisionRef = writeDecisionRecord(taskDir, "document-amendment.md");
+
+    const denied = run(
+      root,
+      "amend",
+      "--field",
+      "plan_documents",
+      "--value",
+      "current",
+      "--reason",
+      "review evidence requires a documented clarification",
+      "--decision-ref",
+      decisionRef,
+    );
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toContain("requires --approved-by");
+
+    const amended = run(
+      root,
+      "amend",
+      "--field",
+      "plan_documents",
+      "--value",
+      "current",
+      "--reason",
+      "review evidence requires a documented clarification",
+      "--approved-by",
+      "human/root",
+      "--decision-ref",
+      decisionRef,
+    );
+    expect(amended.status, amended.stderr).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const after = readTask(taskDir) as TestTask & {
+      plan_anchor: { hash: string; projection: { plan_documents: unknown[] } };
+      plan_change_ref?: string;
+    };
+    expect(after.plan_anchor.hash).not.toBe(before.plan_anchor.hash);
+    expect(after.plan_anchor.projection.plan_documents.length).toBeGreaterThan(0);
+    expect(after.plan_change_ref).toBe(decisionRef);
+
+    const events = fs
+      .readFileSync(path.join(taskDir, "hermes", "task-events.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const anchors = events.filter((event) => event.event_type === "plan_validated");
+    expect(anchors).toHaveLength(2);
+    expect((anchors[0].plan_anchor as { hash: string }).hash).toBe(before.plan_anchor.hash);
+    expect((anchors[1].plan_anchor as { hash: string }).hash).toBe(after.plan_anchor.hash);
+  });
+
+  it("requires a decision record and human approval to change validated acceptance", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const before = (readTask(taskDir) as TestTask & {
+      plan_anchor: { hash: string };
+    }).plan_anchor.hash;
+
+    const denied = run(
+      root,
+      "amend",
+      "--field",
+      "definition_of_done",
+      "--value",
+      '["Artifact exists and behavior is exercised"]',
+      "--reason",
+      "strengthen acceptance after review",
+    );
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toContain("approved plan change definition_of_done requires --approved-by");
+
+    const decisionRef = writeDecisionRecord(taskDir, "acceptance-amendment.md");
+    expect(
+      run(
+        root,
+        "amend",
+        "--field",
+        "definition_of_done",
+        "--value",
+        '["Artifact exists and behavior is exercised"]',
+        "--reason",
+        "strengthen acceptance after review",
+        "--approved-by",
+        "human/root",
+        "--decision-ref",
+        decisionRef,
+      ).status,
+    ).toBe(0);
+    const acceptanceValidated = run(root, "validate");
+    expect(acceptanceValidated.status, acceptanceValidated.stderr).toBe(0);
+    const after = readTask(taskDir) as TestTask & { plan_anchor: { hash: string } };
+    expect(after.plan_anchor.hash).not.toBe(before);
+  });
+
+  it("rejects unrelated changes added after an approved amendment", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const decisionRef = writeDecisionRecord(taskDir, "acceptance-projection.md");
+    expect(
+      run(
+        root,
+        "amend",
+        "--field",
+        "definition_of_done",
+        "--value",
+        '["Artifact exists and behavior is exercised"]',
+        "--reason",
+        "approved acceptance refinement",
+        "--approved-by",
+        "human/root",
+        "--decision-ref",
+        decisionRef,
+      ).status,
+    ).toBe(0);
+
+    const tampered = readTask(taskDir) as TestTask & { in_scope?: string[] };
+    tampered.in_scope = ["unapproved extra scope"];
+    writeTask(taskDir, tampered);
+    const validation = run(root, "validate");
+    expect(validation.status).toBe(1);
+    expect(validation.stderr).toContain("unapproved changes after plan amendment");
+    expect(validation.stderr).toContain("in_scope");
+  });
+
+  it("requires failure context before an approved validated plan change", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const decisionRef = "incomplete-amendment.md";
+    fs.writeFileSync(
+      path.join(taskDir, decisionRef),
+      [
+        "# Research Decision",
+        "",
+        "## Decision",
+        "Tighten the acceptance condition.",
+        "",
+        "## Rationale",
+        "Review found an untested behavior.",
+        "",
+        "## Evidence",
+        "The review report identifies the missing test.",
+        "",
+        "## Alternatives",
+        "Leave the acceptance condition unchanged.",
+        "",
+        "## Failure Conditions",
+        "The added validation still does not cover the required behavior.",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const denied = run(
+      root,
+      "amend",
+      "--field",
+      "definition_of_done",
+      "--value",
+      '["Artifact exists and behavior is exercised"]',
+      "--reason",
+      "review exposed an acceptance gap",
+      "--approved-by",
+      "human/root",
+      "--decision-ref",
+      decisionRef,
+    );
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toContain("Original Commitment");
+    expect(denied.stderr).toContain("Failure Evidence");
+    expect(denied.stderr).toContain("Failed Attempts");
+    expect(readTask(taskDir).definition_of_done).toEqual(["Artifact exists"]);
   });
 
   it("keeps command and file microsteps inside done_when", () => {
@@ -868,6 +1178,7 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
         "one reviewed retry",
       ).status,
     ).toBe(1);
+    const decisionRef = writeDecisionRecord(taskDir, "repair-limit-amendment.md");
     expect(
       run(
         root,
@@ -880,6 +1191,8 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
         "one reviewed retry",
         "--approved-by",
         "human/root",
+        "--decision-ref",
+        decisionRef,
       ).status,
     ).toBe(0);
     const task = readTask(taskDir);
@@ -889,6 +1202,26 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(task.work_packages[0].status).toBe("pending");
     expect(task.blockers).toEqual([]);
     expect(run(root, "validate").status).toBe(0);
+  });
+
+  it("requires a recorded decision for closure mode changes", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const denied = run(
+      root,
+      "amend",
+      "--field",
+      "closure_mode",
+      "--value",
+      "standard",
+      "--reason",
+      "formal validation is now required",
+      "--approved-by",
+      "human/root",
+    );
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toContain("requires --decision-ref");
+    expect(readTask(taskDir)).toMatchObject({ closure_mode: "lean" });
   });
 
   it("requires explicit human approval for high-risk amendments", () => {
@@ -908,6 +1241,38 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(readTask(taskDir).meta.research_contract?.dataset).toBeUndefined();
     expect(readTask(taskDir).hermes_phase).toBe("blocked");
 
+    const pendingStatus = run(root, "status", "--json");
+    expect(pendingStatus.status).toBe(0);
+    const pending = JSON.parse(pendingStatus.stdout).pending_approvals;
+    expect(pending).toEqual([
+      expect.objectContaining({
+        field: "dataset",
+        task_revision: readTask(taskDir).hermes_revision,
+        requires_decision_record: true,
+        requires_human_approval: true,
+      }),
+    ]);
+    expect(run(root, "capsule").stdout).toContain("Pending approval: dataset");
+    const amendmentEvent = fs.readFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      "utf-8",
+    );
+    expect(amendmentEvent).toContain('"decision_requirement":"required"');
+    const legacyEvents = amendmentEvent.trim().split("\n").map((line) => JSON.parse(line));
+    delete legacyEvents.at(-1).decision_requirement;
+    fs.writeFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      `${legacyEvents.map((event) => JSON.stringify(event)).join("\n")}\n`,
+    );
+    expect(JSON.parse(run(root, "status", "--json").stdout).pending_approvals).toEqual([
+      expect.objectContaining({
+        requires_decision_record: true,
+        requires_human_approval: true,
+      }),
+    ]);
+
+    const amendmentRef = writeDecisionRecord(taskDir, "dataset-amendment.md");
+
     const approved = run(
       root,
       "amend",
@@ -919,6 +1284,8 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       "approved source",
       "--approved-by",
       "human/root",
+      "--decision-ref",
+      amendmentRef,
     );
     expect(approved.status).toBe(0);
     const task = readTask(taskDir);
@@ -928,12 +1295,107 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(task.research_route).toBe("exploration");
     expect(task.research_change_fields).toEqual(["dataset"]);
     expect(task.grill_completed).toBe(false);
+    expect(JSON.parse(run(root, "status", "--json").stdout).pending_approvals).toEqual([]);
     expect(run(root, "validate").status).toBe(1);
     const decisionRef = writeDecisionRecord(taskDir);
-    expect(
-      run(root, "grill", "--complete", "--decision-ref", decisionRef).status,
-    ).toBe(0);
+    const grilled = run(root, "grill", "--complete", "--decision-ref", decisionRef);
+    expect(grilled.status, grilled.stderr).toBe(0);
     expect(run(root, "validate").status).toBe(0);
+  });
+
+  it("shows a compact timeline without raw dispatch audit payloads", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    fs.writeFileSync(
+      path.join(taskDir, "hermes", "dispatch_audit.jsonl"),
+      `${JSON.stringify({
+        type: "dispatch_audit",
+        timestamp: "2026-07-25T12:00:00+00:00",
+        job_id: "job-7",
+        event: "result_confirmed",
+        decision: "RAW_DECISION_MUST_NOT_APPEAR\n+++ a/dispatch.log",
+        metrics: { raw_log: "DISPATCH_LOG_MUST_NOT_APPEAR" },
+      })}\n`,
+    );
+    const result = run(root, "timeline", "--json", "--limit", "2");
+    expect(result.status, result.stderr).toBe(0);
+    const timeline = JSON.parse(result.stdout);
+    expect(timeline.entries).toHaveLength(2);
+    expect(timeline.entries).toContainEqual(expect.objectContaining({
+      source: "dispatch",
+      event: "result_confirmed",
+      job_id: "job-7",
+      summary: "result confirmed",
+    }));
+    expect(result.stdout).not.toContain("DISPATCH_LOG_MUST_NOT_APPEAR");
+    expect(result.stdout).not.toContain("RAW_DECISION_MUST_NOT_APPEAR");
+    expect(result.stdout.length).toBeLessThan(1600);
+  });
+
+  it("does not expose amendment reasons or accept an invalid timeline limit", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const before = readTask(taskDir);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const beforeEvents = fs.readFileSync(eventPath, "utf-8");
+    const rejected = run(root, "timeline", "--limit", "0");
+    expect(rejected.status).toBe(2);
+    expect(readTask(taskDir)).toEqual(before);
+    expect(fs.readFileSync(eventPath, "utf-8")).toBe(beforeEvents);
+
+    fs.appendFileSync(
+      eventPath,
+      `${JSON.stringify({
+        event_type: "plan_amended",
+        timestamp: "2026-07-25T12:01:00+00:00",
+        field: "dataset",
+        reason: "RAW_DIFF_MUST_NOT_APPEAR\n+++ a/secret.log\nFULL_LOG_MUST_NOT_APPEAR",
+      })}\n`,
+    );
+    const timeline = run(root, "timeline", "--json");
+    expect(timeline.status, timeline.stderr).toBe(0);
+    expect(timeline.stdout).toContain("plan amendment recorded: dataset");
+    expect(timeline.stdout).not.toContain("RAW_DIFF_MUST_NOT_APPEAR");
+    expect(timeline.stdout).not.toContain("FULL_LOG_MUST_NOT_APPEAR");
+  });
+
+  it("keeps a valid timeline read-only when lifecycle state is repairable", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const inconsistent = readTask(taskDir);
+    inconsistent.current_work_package = "missing-package";
+    writeTask(taskDir, inconsistent);
+    const beforeTask = fs.readFileSync(path.join(taskDir, "task.json"), "utf-8");
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const beforeEvents = fs.readFileSync(eventPath, "utf-8");
+
+    const result = run(root, "timeline", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8")).toBe(beforeTask);
+    expect(fs.readFileSync(eventPath, "utf-8")).toBe(beforeEvents);
+  });
+
+  it("bounds timeline output to recent records from long event history", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const history = Array.from({ length: 160 }, (_, index) => {
+      const hour = String(Math.floor(index / 60)).padStart(2, "0");
+      const minute = String(index % 60).padStart(2, "0");
+      return JSON.stringify({
+        event_type: "phase_changed",
+        timestamp: `2026-07-25T${hour}:${minute}:00+00:00`,
+        package_id: `WP${index}`,
+        reason: `old event ${index}`,
+      });
+    });
+    fs.writeFileSync(eventPath, `${history.join("\n")}\n`);
+
+    const result = run(root, "timeline", "--json", "--limit", "3");
+    expect(result.status, result.stderr).toBe(0);
+    const timeline = JSON.parse(result.stdout);
+    expect(timeline.entries).toHaveLength(3);
+    expect(timeline.entries.map((entry: { package_id: string }) => entry.package_id))
+      .toEqual(["WP157", "WP158", "WP159"]);
   });
 
   it("preserves the completed decision until a research amendment is applied", () => {
@@ -989,6 +1451,10 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       grill_completed: true,
     });
 
+    const restored = readTask(taskDir);
+    restored.meta.research_contract = {};
+    writeTask(taskDir, restored);
+
     const approved = run(
       root,
       "amend",
@@ -1000,12 +1466,31 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       "approved split change",
       "--approved-by",
       "human/root",
+      "--decision-ref",
+      writeDecisionRecord(taskDir, "split-amendment.md"),
     );
     expect(approved.status).toBe(0);
     expect(readTask(taskDir)).toMatchObject({
       decision_ref: null,
       grill_completed: false,
     });
+  });
+
+  it("keeps a drift-blocked package unchanged when repair is requested", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    const drifted = readTask(taskDir);
+    drifted.work_packages[0].done_when = ["A weaker result exists"];
+    writeTask(taskDir, drifted);
+    expect(run(root, "package-check").status).toBe(1);
+    const beforeRepair = structuredClone(readTask(taskDir).work_packages[0]);
+
+    const repair = run(root, "repair");
+    expect(repair.status).toBe(1);
+    const afterRepair = readTask(taskDir);
+    expect(afterRepair.hermes_phase).toBe("blocked");
+    expect(afterRepair.work_packages[0]).toEqual(beforeRepair);
   });
 
   it("treats functional model architecture changes as high risk", () => {
@@ -1042,6 +1527,8 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       "new model behavior",
       "--approved-by",
       "human/root",
+      "--decision-ref",
+      writeDecisionRecord(taskDir, "architecture-amendment.md"),
     );
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("independent exploration task");
@@ -1098,6 +1585,54 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
         path.join(root, ".trellis", "tasks", "archive", archiveMonth, "demo"),
       ),
     ).toBe(true);
+    const archivedEvents = fs.readFileSync(
+      path.join(
+        root,
+        ".trellis",
+        "tasks",
+        "archive",
+        archiveMonth,
+        "demo",
+        "hermes",
+        "task-events.jsonl",
+      ),
+      "utf-8",
+    );
+    expect(archivedEvents).toContain('"event_type":"task_archived"');
+  });
+
+  it("restores a task when its archive event cannot be recorded", () => {
+    expect(plan(root, ["Lean result verified"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    completeCurrent(root, "archive-event-failure");
+    expect(run(root, "close").status).toBe(0);
+    fs.chmodSync(path.join(taskDir, "hermes"), 0o500);
+
+    const archive = runTask(root, "archive", "demo", "--no-commit");
+    fs.chmodSync(path.join(taskDir, "hermes"), 0o700);
+    expect(archive.status).toBe(1);
+    expect(archive.stderr).toContain("task was restored to its active location");
+    expect(fs.existsSync(taskDir)).toBe(true);
+    const archiveMonth = new Date().toISOString().slice(0, 7);
+    expect(
+      fs.existsSync(
+        path.join(root, ".trellis", "tasks", "archive", archiveMonth, "demo"),
+      ),
+    ).toBe(false);
+  });
+
+  it("refuses archive when a closed task no longer matches its plan anchor", () => {
+    expect(plan(root, ["Lean result verified"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    completeCurrent(root, "anchored-close");
+    expect(run(root, "close").status).toBe(0);
+    const changed = readTask(taskDir);
+    changed.definition_of_done = ["A weaker post-close requirement"];
+    writeTask(taskDir, changed);
+
+    const archive = runTask(root, "archive", "demo", "--no-commit");
+    expect(archive.status).toBe(1);
+    expect(archive.stderr).toContain("plan anchor is drifted");
   });
 
   it("refuses archive when closure fields are forged without a close event", () => {
@@ -1118,6 +1653,41 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(archive.status).toBe(1);
     expect(archive.stderr).toContain("task_closed event is missing");
     expect(fs.existsSync(taskDir)).toBe(true);
+  });
+
+  it("rolls back validation when its semantic event cannot be recorded", () => {
+    expect(plan(root, ["Lean result verified"]).status).toBe(0);
+    const beforeValidation = readTask(taskDir);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    fs.mkdirSync(eventPath, { recursive: true });
+
+    const result = run(root, "validate");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("failed to read task event log");
+    expect(readTask(taskDir)).toEqual(beforeValidation);
+  });
+
+  it("rolls back an amendment when its semantic event cannot be recorded", () => {
+    expect(plan(root, ["Lean result verified"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const beforeAmendment = readTask(taskDir);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    fs.rmSync(eventPath);
+    fs.mkdirSync(eventPath);
+
+    const result = run(
+      root,
+      "amend",
+      "--field",
+      "work_packages.WP1.title",
+      "--value",
+      "Renamed result package",
+      "--reason",
+      "clarify the package outcome",
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("failed to read task event log");
+    expect(readTask(taskDir)).toEqual(beforeAmendment);
   });
 
   it("rolls back task state when recording the close event fails", () => {

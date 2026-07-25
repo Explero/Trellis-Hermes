@@ -96,6 +96,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
     }
     writeJson(path.join(taskDir, "task.json"), baseTask());
     fs.writeFileSync(path.join(taskDir, "prd.md"), "# PRD\n", "utf-8");
+    anchorTask();
     fs.mkdirSync(path.join(root, "src"), { recursive: true });
     fs.writeFileSync(path.join(root, "src", "app.ts"), "export {};\n", "utf-8");
     const sessions = path.join(root, ".trellis", ".runtime", "sessions");
@@ -162,6 +163,27 @@ describe("Agent Context Firewall dispatch CLI", () => {
     }
     args.push(...extra);
     return run(args);
+  }
+
+  function anchorTask(): void {
+    const result = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        [
+          "import json, sys",
+          "from pathlib import Path",
+          "sys.path.insert(0, '.trellis/scripts')",
+          "from common.closure import create_plan_anchor",
+          "path = Path('.trellis/tasks/demo/task.json')",
+          "task = json.loads(path.read_text(encoding='utf-8'))",
+          "task['plan_anchor'] = create_plan_anchor(task, path.parent)",
+          "path.write_text(json.dumps(task, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')",
+        ].join("; "),
+      ],
+      { cwd: root, encoding: "utf-8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
   }
 
   function apply(jobId: string, value: Record<string, unknown>): CommandResult {
@@ -248,6 +270,63 @@ describe("Agent Context Firewall dispatch CLI", () => {
     expect(dispatch.body.length).toBeLessThanOrEqual(2000);
     expect(dispatch.audit.metrics.body_chars).toBe(dispatch.body.length);
     expect(dispatch.audit.metrics.ref_count).toBe(1);
+  });
+
+  it("requires a validated plan before execution dispatch", () => {
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.plan_anchor = null;
+    writeJson(path.join(taskDir, "task.json"), task);
+
+    const rejected = create("job-unvalidated");
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("plan_not_validated");
+  });
+
+  it("rechecks the plan anchor before an existing dispatch executes", () => {
+    expect(create("job-anchor-removed").status).toBe(0);
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.plan_anchor = null;
+    writeJson(path.join(taskDir, "task.json"), task);
+
+    const rejected = run([
+      "validate", "--task", "demo", "--job-id", "job-anchor-removed",
+    ]);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("plan_not_validated");
+  });
+
+  it("binds formal dispatches to the approved plan anchor", () => {
+    anchorTask();
+    expect(create("job-anchor").status).toBe(0);
+    const dispatch = JSON.parse(
+      fs.readFileSync(
+        path.join(taskDir, "hermes", "dispatches", "job-anchor.dispatch.json"),
+        "utf-8",
+      ),
+    ) as { plan_anchor_id: string; plan_anchor_hash: string; body: string };
+    expect(dispatch.plan_anchor_id).toMatch(/^pa-/);
+    expect(dispatch.plan_anchor_hash).toMatch(/^sha256:/);
+    expect(dispatch.body).toContain("plan_anchor:");
+
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.definition_of_done = ["A weaker replacement requirement"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    const rejected = run(["validate", "--task", "demo", "--job-id", "job-anchor"]);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("plan anchor drift detected");
+  });
+
+  it("rejects dispatch after a validated plan document changes", () => {
+    anchorTask();
+    fs.appendFileSync(path.join(taskDir, "prd.md"), "\nUnapproved plan replacement.\n");
+
+    const rejected = create("job-document-drift");
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("plan anchor drift detected");
+    expect(rejected.stderr).toContain("plan_documents");
+    expect(fs.existsSync(
+      path.join(taskDir, "hermes", "dispatches", "job-document-drift.dispatch.json"),
+    )).toBe(false);
   });
 
   it("permits a coder configuration dispatch only for the current task handoff", () => {
@@ -474,6 +553,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
         },
       }),
     );
+    anchorTask();
     const excluded = create("job-excluded-platform", "coder", [
       "--platform",
       "codex",
@@ -503,6 +583,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
 
   it("allows publication packet creation with the compact protocol", () => {
     writeJson(path.join(taskDir, "task.json"), baseTask({ closure_mode: "publication" }));
+    anchorTask();
     const result = run(
       [
         "create", "--task", "demo", "--job-id", "job-publication", "--role", "planner",
@@ -752,6 +833,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
     );
 
     writeJson(path.join(taskDir, "task.json"), baseTask());
+    anchorTask();
     expect(create("job-async").status).toBe(0);
     const asyncResult = runHook("inject-subagent-context.py", {
       cwd: root,

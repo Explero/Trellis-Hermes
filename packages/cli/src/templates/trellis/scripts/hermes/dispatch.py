@@ -13,7 +13,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from common.closure import ClosureError, resolve_closure_task
+from common.closure import ClosureError, actor_name, plan_anchor_status, resolve_closure_task
+from common.lifecycle import reconcile_task_lifecycle
 from common.dispatch import (
     DispatchError,
     accept_result_text,
@@ -128,6 +129,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         task_dir, task, root = resolve_closure_task(args.task)
+        if args.command == "create" and plan_anchor_status(task, task_dir).get("upgrade_required") is True:
+            reconcile_task_lifecycle(
+                task_dir,
+                task,
+                root=root,
+                actor=actor_name(root),
+                reason="dispatch.py create plan-anchor upgrade",
+            )
         if args.command == "create":
             spec = {
                 "job_id": args.job_id,

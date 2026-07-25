@@ -7,6 +7,7 @@ Reads settings from .trellis/config.yaml with sensible defaults.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -167,6 +168,7 @@ def _next_content_line(lines: list[str], start: int) -> tuple[int, str]:
 DEFAULT_SESSION_COMMIT_MESSAGE = "chore: record journal"
 DEFAULT_MAX_JOURNAL_LINES = 2000
 DEFAULT_SESSION_AUTO_COMMIT = True
+DEFAULT_TASK_LIFECYCLE_ENABLED = True
 
 CONFIG_FILE = "config.yaml"
 
@@ -241,6 +243,40 @@ def get_session_auto_commit(repo_root: Path | None = None) -> bool:
         file=sys.stderr,
     )
     return DEFAULT_SESSION_AUTO_COMMIT
+
+
+def get_task_lifecycle_enabled(repo_root: Path | None = None) -> bool:
+    """Return whether deterministic Hermes lifecycle reconciliation is enabled."""
+    env_value = os.environ.get("TRELLIS_TASK_LIFECYCLE")
+    if env_value is not None:
+        normalized = env_value.strip().lower()
+        if normalized in ("true", "yes", "1", "on"):
+            return True
+        if normalized in ("false", "no", "0", "off"):
+            return False
+        print(
+            f"[WARN] invalid TRELLIS_TASK_LIFECYCLE value: {env_value!r}; using true (default)",
+            file=sys.stderr,
+        )
+        return DEFAULT_TASK_LIFECYCLE_ENABLED
+
+    config = _load_config(repo_root)
+    lifecycle = config.get("task_lifecycle")
+    if not isinstance(lifecycle, dict):
+        return DEFAULT_TASK_LIFECYCLE_ENABLED
+    raw = lifecycle.get("enabled", DEFAULT_TASK_LIFECYCLE_ENABLED)
+    if isinstance(raw, bool):
+        return raw
+    normalized = str(raw).strip().lower()
+    if normalized in ("true", "yes", "1", "on"):
+        return True
+    if normalized in ("false", "no", "0", "off"):
+        return False
+    print(
+        f"[WARN] invalid task_lifecycle.enabled value: {raw!r}; using true (default)",
+        file=sys.stderr,
+    )
+    return DEFAULT_TASK_LIFECYCLE_ENABLED
 
 
 def get_hooks(event: str, repo_root: Path | None = None) -> list[str]:

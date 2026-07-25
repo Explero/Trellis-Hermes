@@ -30,6 +30,7 @@
 - 项目规范和工作流规则放进 `.trellis/spec/` 与 `.trellis/workflow.md`；
 - 子代理执行记录、实验配置、指标结构和报告模板放进 `.trellis/hermes/` 相关目录；
 - 关键门禁采用“缺记录就失败”的方式，减少 AI 在流程里跳步。
+- 内置任务生命周期协调默认启用，在创建、启动、子代理返回、结束、关闭和归档边界修复可确定的状态偏差，并记录修订历史。
 
 它的目标不是让 AI 更快地直接写代码，而是让科研项目里的 AI 协作更可追踪、可复盘、可审查。
 
@@ -97,7 +98,7 @@ node packages/cli/scripts/release-preflight.js verify-packed-cli
 新包发布后，可固定安装本次测试版：
 
 ```bash
-npm install -g research-trellis@0.7.1-beta.1
+npm install -g research-trellis@0.7.1-beta.2
 research-trellis --version
 ```
 
@@ -107,7 +108,7 @@ research-trellis --version
 
 ```bash
 npm uninstall -g trellis-hermes
-npm install -g research-trellis@0.7.1-beta.1
+npm install -g research-trellis@0.7.1-beta.2
 research-trellis --version
 ```
 

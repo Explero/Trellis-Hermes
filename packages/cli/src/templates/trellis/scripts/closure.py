@@ -18,13 +18,16 @@ from common.closure import (
     block_package,
     build_capsule,
     check_package,
+    closure_timeline,
     closure_next_action,
     close_task,
     complete_package,
+    format_closure_timeline,
     format_audit_yaml,
     is_closure_task,
     mark_grill_complete,
     package_by_id,
+    pending_approval_summaries,
     plan_closure,
     repair_closure,
     resolve_closure_task,
@@ -33,11 +36,22 @@ from common.closure import (
     validate_and_ready,
     write_handoff,
 )
+from common.lifecycle import reconcile_task_lifecycle
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--task", help="Task name/path; defaults to active task")
     parser.add_argument("--actor", help="Actor written to task-events.jsonl")
+
+
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed < 1 or parsed > 100:
+        raise argparse.ArgumentTypeError("must be between 1 and 100")
+    return parsed
 
 
 def package_spec(value: str) -> dict[str, Any]:
@@ -91,6 +105,11 @@ def parser() -> argparse.ArgumentParser:
     add_common(status)
     status.add_argument("--json", action="store_true")
 
+    timeline = subparsers.add_parser("timeline", help="Show compact closure event timeline")
+    add_common(timeline)
+    timeline.add_argument("--limit", type=positive_int, default=12)
+    timeline.add_argument("--json", action="store_true")
+
     next_command = subparsers.add_parser("next", help="Show the bounded next action")
     add_common(next_command)
 
@@ -124,7 +143,11 @@ def parser() -> argparse.ArgumentParser:
     amend.add_argument("--value", required=True, help="JSON value or plain string")
     amend.add_argument("--reason", required=True)
     amend.add_argument("--affected-package", action="append", default=[])
-    amend.add_argument("--approved-by", help="Required for high-risk research contract changes")
+    amend.add_argument("--approved-by", help="Required for high-risk or validated acceptance changes")
+    amend.add_argument(
+        "--decision-ref",
+        help="Required for approved post-validation acceptance or research-contract changes",
+    )
 
     audit = subparsers.add_parser("audit", help="Audit closure without making a new plan")
     add_common(audit)
@@ -151,10 +174,18 @@ def main(argv: list[str] | None = None) -> int:
         task_dir, data, repo_root = resolve_closure_task(args.task)
         actor = actor_name(repo_root, args.actor)
         if not is_closure_task(data) and args.command != "plan":
-            if args.command in {"status", "next", "capsule"}:
+            if args.command in {"status", "next", "capsule", "timeline"}:
                 print("Compatibility mode: legacy non-Hermes task; run closure.py plan to opt in.")
                 return 0
             raise ClosureError("legacy non-Hermes task; run closure.py plan before closure commands")
+        if is_closure_task(data) and args.command not in {"plan", "timeline"}:
+            reconcile_task_lifecycle(
+                task_dir,
+                data,
+                root=repo_root,
+                actor=actor,
+                reason=f"closure.py {args.command}",
+            )
         if args.command == "plan":
             warnings = plan_closure(
                 task_dir,
@@ -211,9 +242,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "status":
             if args.json:
-                print(json.dumps(_status_record(data), ensure_ascii=False, indent=2))
+                print(json.dumps(_status_record(task_dir, data), ensure_ascii=False, indent=2))
             else:
                 print(build_capsule(task_dir, data, repo_root))
+            return 0
+        if args.command == "timeline":
+            timeline = closure_timeline(task_dir, data, limit=args.limit)
+            if args.json:
+                print(json.dumps(timeline, ensure_ascii=False, indent=2))
+            else:
+                print(format_closure_timeline(timeline))
             return 0
         if args.command == "next":
             print(closure_next_action(data))
@@ -267,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                 actor=actor,
                 affected_packages=args.affected_package,
                 approved_by=args.approved_by,
+                decision_ref=args.decision_ref,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
@@ -303,7 +342,7 @@ def _json_or_text(value: str) -> Any:
         return value
 
 
-def _status_record(data: dict[str, Any]) -> dict[str, Any]:
+def _status_record(task_dir, data: dict[str, Any]) -> dict[str, Any]:
     current = data.get("current_work_package")
     current_package = package_by_id(data, str(current)) if current else None
     return {
@@ -314,6 +353,7 @@ def _status_record(data: dict[str, Any]) -> dict[str, Any]:
         "current_work_package": current_package,
         "next_action": closure_next_action(data),
         "blockers": data.get("blockers") or [],
+        "pending_approvals": pending_approval_summaries(task_dir, data),
         "repair_count": data.get("repair_count", 0),
         "max_repair_count": data.get("max_repair_count", 1),
     }
