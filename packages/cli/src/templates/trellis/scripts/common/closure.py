@@ -2628,7 +2628,10 @@ def closure_timeline(
         "result_confirmed": "result confirmed",
         "result_rejected": "result rejected",
     }
-    for event in _read_jsonl_values(task_dir / "hermes" / "task-events.jsonl"):
+    for event in _read_jsonl_tail_values(
+        task_dir / "hermes" / "task-events.jsonl",
+        limit,
+    ):
         event_type = event.get("event_type")
         timestamp = event.get("timestamp")
         if not isinstance(event_type, str) or not isinstance(timestamp, str):
@@ -2646,7 +2649,10 @@ def closure_timeline(
                 "summary": summary,
             }
         )
-    for event in _read_jsonl_values(task_dir / "hermes" / "dispatch_audit.jsonl"):
+    for event in _read_jsonl_tail_values(
+        task_dir / "hermes" / "dispatch_audit.jsonl",
+        limit,
+    ):
         event_name = event.get("event")
         timestamp = event.get("timestamp")
         if not isinstance(event_name, str) or not isinstance(timestamp, str):
@@ -3307,6 +3313,51 @@ def _read_jsonl_values(path: Path) -> list[dict[str, Any]]:
         if isinstance(value, dict) and "_example" not in value:
             values.append(value)
     return values
+
+
+def _read_jsonl_tail_values(path: Path, limit: int) -> list[dict[str, Any]]:
+    """Read only the newest valid JSONL records needed for a compact view."""
+    if limit < 1 or not path.is_file():
+        return []
+    values: list[dict[str, Any]] = []
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            position = handle.tell()
+            partial = b""
+            while position > 0 and len(values) < limit:
+                chunk_size = min(8192, position)
+                position -= chunk_size
+                handle.seek(position)
+                partial = handle.read(chunk_size) + partial
+                lines = partial.split(b"\n")
+                partial = lines[0]
+                for line in reversed(lines[1:]):
+                    value = _jsonl_line_value(line)
+                    if value is not None:
+                        values.append(value)
+                    if len(values) >= limit:
+                        break
+            if len(values) < limit:
+                value = _jsonl_line_value(partial)
+                if value is not None:
+                    values.append(value)
+    except OSError:
+        return []
+    values.reverse()
+    return values
+
+
+def _jsonl_line_value(line: bytes) -> dict[str, Any] | None:
+    if not line.strip():
+        return None
+    try:
+        value = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or "_example" in value:
+        return None
+    return value
 
 
 def _valid_artifact_hash(value: Any) -> bool:

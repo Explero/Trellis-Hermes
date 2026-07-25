@@ -88,7 +88,7 @@ python3 ./.trellis/scripts/closure.py status --task "$TASK" --json
 python3 ./.trellis/scripts/closure.py timeline --task "$TASK"
 ```
 
-`timeline`（时间线）只汇总 `task-events.jsonl`（任务事件记录）和 `dispatch_audit.jsonl`（派发审计记录）的最近 12 条短摘要。它用于快速回看当前任务如何进入此状态，不读取原始终端日志、完整差异、搜索过程或聊天内容；`task.json`（任务状态）仍是当前事实源。
+`timeline`（时间线）只汇总 `task-events.jsonl`（任务事件记录）和 `dispatch_audit.jsonl`（派发审计记录）末尾的最近 12 条短摘要。它不运行生命周期校正、不修改 `task.json`（任务状态）或事件记录；用于快速回看当前任务如何进入此状态，不读取原始终端日志、完整差异、搜索过程或聊天内容。
 
 ## Task Capsule
 

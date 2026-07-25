@@ -1359,6 +1359,45 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(timeline.stdout).not.toContain("FULL_LOG_MUST_NOT_APPEAR");
   });
 
+  it("keeps a valid timeline read-only when lifecycle state is repairable", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const inconsistent = readTask(taskDir);
+    inconsistent.current_work_package = "missing-package";
+    writeTask(taskDir, inconsistent);
+    const beforeTask = fs.readFileSync(path.join(taskDir, "task.json"), "utf-8");
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const beforeEvents = fs.readFileSync(eventPath, "utf-8");
+
+    const result = run(root, "timeline", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8")).toBe(beforeTask);
+    expect(fs.readFileSync(eventPath, "utf-8")).toBe(beforeEvents);
+  });
+
+  it("bounds timeline output to recent records from long event history", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const history = Array.from({ length: 160 }, (_, index) => {
+      const hour = String(Math.floor(index / 60)).padStart(2, "0");
+      const minute = String(index % 60).padStart(2, "0");
+      return JSON.stringify({
+        event_type: "phase_changed",
+        timestamp: `2026-07-25T${hour}:${minute}:00+00:00`,
+        package_id: `WP${index}`,
+        reason: `old event ${index}`,
+      });
+    });
+    fs.writeFileSync(eventPath, `${history.join("\n")}\n`);
+
+    const result = run(root, "timeline", "--json", "--limit", "3");
+    expect(result.status, result.stderr).toBe(0);
+    const timeline = JSON.parse(result.stdout);
+    expect(timeline.entries).toHaveLength(3);
+    expect(timeline.entries.map((entry: { package_id: string }) => entry.package_id))
+      .toEqual(["WP157", "WP158", "WP159"]);
+  });
+
   it("preserves the completed decision until a research amendment is applied", () => {
     expect(
       plan(root, ["Research result is verified"], [

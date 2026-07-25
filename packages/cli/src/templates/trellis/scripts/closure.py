@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("Compatibility mode: legacy non-Hermes task; run closure.py plan to opt in.")
                 return 0
             raise ClosureError("legacy non-Hermes task; run closure.py plan before closure commands")
-        if is_closure_task(data) and args.command != "plan":
+        if is_closure_task(data) and args.command not in {"plan", "timeline"}:
             reconcile_task_lifecycle(
                 task_dir,
                 data,
