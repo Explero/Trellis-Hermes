@@ -79,6 +79,17 @@ python3 ./.trellis/scripts/task.py archive "$TASK" --no-commit
 
 模型架构、新假设、数据、切分、预处理、指标、基线或主张范围变化属于探索性研究；其中模型架构变化必须创建独立探索任务，不会覆盖旧任务结果。旧任务应明确保留为完成、延期、阻塞或失败，而不是把新路线写成原方案已经完成。
 
+## 状态可见性与回放
+
+`status --json`（状态 JSON）会从最新未应用的 `plan_amended`（计划变更）事件显示待处理事项：变更字段、当前 `hermes_revision`（Hermes 修订号）、仍缺少的人工批准或决策记录，以及恢复条件。它不会把聊天中的“已同意”当作批准。
+
+```bash
+python3 ./.trellis/scripts/closure.py status --task "$TASK" --json
+python3 ./.trellis/scripts/closure.py timeline --task "$TASK"
+```
+
+`timeline`（时间线）只汇总 `task-events.jsonl`（任务事件记录）和 `dispatch_audit.jsonl`（派发审计记录）的最近 12 条短摘要。它用于快速回看当前任务如何进入此状态，不读取原始终端日志、完整差异、搜索过程或聊天内容；`task.json`（任务状态）仍是当前事实源。
+
 ## Task Capsule
 
 `capsule`（紧凑上下文）默认控制在约 500–1000 个字符，包含任务目标、范围、模式、阶段、当前工作包、完成条件、下一动作、阻塞项和最多 3 个相关引用。
@@ -190,6 +201,8 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 有活动 closure 任务时，主代理的每次用户请求都会收到一条紧凑续接提示：当前阶段、当前工作包、下一动作和 `task.json`（任务状态）路径。新生成的交接会记录任务修订号；只有修订号仍匹配时，恢复提示才会给出 `HANDOFF.md`（交接摘要）路径。旧格式或过期交接只显示警告，任务状态仍以 `task.json` 为准。交接文件全文不会自动注入，也不会默认传给子代理；`task.py finish`（结束会话）只清除会话指针，不会隐式生成交接。
 
 上下文采用渐进披露：首次进入任务或任务修订变化时，才注入不超过约 1000 字符的 `Task Capsule`（任务胶囊）；后续请求只保留短续接提示。项目背景、研究方案、约束、任务详情和历史记录只提供文件路径，由主代理按当前请求读取直接相关的一个文件，不默认预读全部内容。
+
+在 `compact`（压缩）或 `clear`（清空）后，共享 hook 会再次注入当前 Task Capsule 和短续接提示。交接摘要只在修订号匹配时给出文件路径；其正文、完整需求文档和历史聊天不会自动重新注入，因此恢复时先以当前 `task.json`（任务状态）为准。
 
 ## 常见失败
 

@@ -58,6 +58,7 @@ python3 ./.trellis/scripts/closure.py --help
 python3 ./.trellis/scripts/closure.py plan --task "$TASK"
 python3 ./.trellis/scripts/closure.py validate --task "$TASK"
 python3 ./.trellis/scripts/closure.py status --task "$TASK"
+python3 ./.trellis/scripts/closure.py timeline --task "$TASK"
 python3 ./.trellis/scripts/closure.py next --task "$TASK"
 python3 ./.trellis/scripts/closure.py capsule --task "$TASK"
 python3 ./.trellis/scripts/closure.py package-start --task "$TASK"
@@ -99,6 +100,8 @@ python3 ./.trellis/scripts/hermes/dispatch.py apply --task "$TASK" --job-id <job
 python3 ./.trellis/scripts/hermes/dispatch.py list --task "$TASK"
 python3 ./.trellis/scripts/hermes/dispatch.py status --task "$TASK" --job-id <job>
 ```
+
+`status --json`（状态 JSON）会显示尚未满足的人工批准与决策记录条件。`timeline`（时间线）只读取任务事件和派发审计，默认显示最近 12 条短摘要，不显示原始日志、完整差异或聊天内容。
 
 `create`（创建）会同时生成派发文件和任务卡；`validate`（校验）检查修订号与边界；`show`（显示）默认不读取 raw trace（原始跟踪）；`run`（运行）在当前项目工作区使用紧凑派发协议；`apply`（应用）保存原始结果后只写入净化结果并更新 `next_action`（下一动作）。
 

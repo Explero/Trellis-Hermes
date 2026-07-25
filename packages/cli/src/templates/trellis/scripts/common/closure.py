@@ -2333,6 +2333,7 @@ def amend_plan(
             "affected_packages": affected_ids,
             "field": field,
             "approval_requirement": "human" if requires_human_approval else "none",
+            "decision_requirement": "required" if requires_decision_ref else "none",
             "approved_by": approved_by,
             "applied": applied,
             "research_change": research_change,
@@ -2497,18 +2498,29 @@ def build_capsule(task_dir: Path, data: dict[str, Any], root: Path | None = None
     anchor = plan_anchor_status(data, task_dir)
     anchor_label = anchor["id"] or "unvalidated"
     anchor_state = anchor["status"]
+    pending_approvals = pending_approval_summaries(task_dir, data)
     lines = [
         f"Task: {data.get('id') or task_dir.name} | {data.get('title') or task_dir.name}",
         f"Intent: {_clip(str(data.get('intent') or data.get('description') or ''), 180)}",
         f"Scope: {scope or '-'} | Out: {excluded or '-'}",
         f"Mode/Phase: {data.get('closure_mode', 'lean')} / {data.get('hermes_phase', 'planning')}",
+    ]
+    if pending_approvals:
+        pending = pending_approvals[0]
+        requirements = "+".join(pending["requirements"])
+        lines.append(
+            "Pending approval: "
+            + f"{pending['field']} @ r{pending['task_revision']}; {requirements}; "
+            + _clip(pending["recovery_condition"], 180)
+        )
+    lines.extend([
         f"Plan anchor: {anchor_label} / {anchor_state}",
         "Definition: " + _compact_list(_string_list(data.get("definition_of_done")), 2, 220),
         research_route_summary(data),
         "Route rule: " + research_route_rule(data),
         f"Verify: {constraints['validation_level']} | Excluded platforms: {_compact_list(constraints['excluded_platforms'], 2) or '-'}",
         f"Current: {current_id or '-'}" + (f" - {_clip(str(current.get('outcome') or ''), 140)}" if current else ""),
-    ]
+    ])
     if current:
         lines.append("Done when: " + _compact_list(_string_list(current.get("done_when")), 3, 240))
     decision_ref = data.get("decision_ref")
@@ -2521,6 +2533,160 @@ def build_capsule(task_dir: Path, data: dict[str, Any], root: Path | None = None
         lines.append("Refs: " + ", ".join(refs))
     capsule = "\n".join(lines)
     return capsule if len(capsule) <= 1000 else capsule[:997].rstrip() + "..."
+
+
+def pending_approval_summaries(task_dir: Path, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return unresolved approval requirements from the latest amendment per field.
+
+    The event log is historical evidence, while task.json remains authoritative.
+    Looking only at the latest amendment for each field prevents an old rejected
+    proposal from remaining visible after the same change was later approved.
+    """
+    latest_by_field: dict[str, dict[str, Any]] = {}
+    for event in _read_jsonl_values(task_dir / "hermes" / "task-events.jsonl"):
+        if event.get("event_type") != "plan_amended":
+            continue
+        field = event.get("field")
+        if isinstance(field, str) and field.strip():
+            latest_by_field[field] = event
+
+    revision = data.get("hermes_revision", 0)
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        revision = 0
+    pending: list[dict[str, Any]] = []
+    for event in latest_by_field.values():
+        if event.get("applied") is not False:
+            continue
+        approval_required = event.get("approval_requirement") == "human"
+        approval_granted = str(event.get("approved_by") or "").casefold() in {
+            "human",
+            "root",
+            "human/root",
+        }
+        decision_required = event.get("decision_requirement") == "required"
+        if "decision_requirement" not in event:
+            field = str(event.get("field") or "")
+            decision_required = any(
+                f"requires --decision-ref: {field}" in str(blocker)
+                for blocker in _string_list(data.get("blockers"))
+            )
+        decision_recorded = isinstance(event.get("decision_ref"), str) and bool(
+            str(event.get("decision_ref")).strip()
+        )
+        needs_human = approval_required and not approval_granted
+        needs_decision = decision_required and not decision_recorded
+        if not needs_human and not needs_decision:
+            continue
+        requirements: list[str] = []
+        if needs_decision:
+            requirements.append("decision record")
+        if needs_human:
+            requirements.append("human approval")
+        recovery = "Add " + " and ".join(requirements) + ", then rerun amend."
+        pending.append(
+            {
+                "field": str(event["field"]),
+                "task_revision": revision,
+                "requirements": requirements,
+                "requires_decision_record": needs_decision,
+                "requires_human_approval": needs_human,
+                "recovery_condition": recovery,
+            }
+        )
+    return pending
+
+
+def closure_timeline(
+    task_dir: Path,
+    data: dict[str, Any],
+    *,
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Return a short replay index without exposing raw logs or event payloads."""
+    if limit < 1:
+        raise ClosureError("timeline limit must be at least 1")
+    entries: list[dict[str, Any]] = []
+    event_labels = {
+        "plan_validated": "plan validated",
+        "plan_anchor_initialized": "plan anchor initialized",
+        "plan_drift_detected": "plan drift detected",
+        "phase_changed": "phase changed",
+        "package_started": "package started",
+        "package_completed": "package completed",
+        "package_blocked": "package blocked",
+        "plan_amended": "plan amendment recorded",
+        "research_route_updated": "research route updated",
+        "grill_completed": "exploration decision recorded",
+        "repair_started": "bounded repair started",
+        "task_closed": "task closed",
+        "task_archived": "task archived",
+        "lifecycle_reconciled": "lifecycle reconciled",
+    }
+    dispatch_labels = {
+        "dispatch_validated": "dispatch validated",
+        "dispatch_started": "dispatch started",
+        "result_confirmed": "result confirmed",
+        "result_rejected": "result rejected",
+    }
+    for event in _read_jsonl_values(task_dir / "hermes" / "task-events.jsonl"):
+        event_type = event.get("event_type")
+        timestamp = event.get("timestamp")
+        if not isinstance(event_type, str) or not isinstance(timestamp, str):
+            continue
+        summary = event_labels.get(event_type, "closure event recorded")
+        field = event.get("field")
+        if isinstance(field, str) and field.strip():
+            summary += f": {field.strip()}"
+        entries.append(
+            {
+                "timestamp": timestamp,
+                "source": "task",
+                "event": event_type,
+                "package_id": event.get("package_id") if isinstance(event.get("package_id"), str) else None,
+                "summary": summary,
+            }
+        )
+    for event in _read_jsonl_values(task_dir / "hermes" / "dispatch_audit.jsonl"):
+        event_name = event.get("event")
+        timestamp = event.get("timestamp")
+        if not isinstance(event_name, str) or not isinstance(timestamp, str):
+            continue
+        entries.append(
+            {
+                "timestamp": timestamp,
+                "source": "dispatch",
+                "event": event_name,
+                "job_id": event.get("job_id") if isinstance(event.get("job_id"), str) else None,
+                "summary": dispatch_labels.get(event_name, "dispatch audit recorded"),
+            }
+        )
+    entries.sort(key=lambda item: (str(item["timestamp"]), str(item["source"]), str(item["event"])))
+    revision = data.get("hermes_revision", 0)
+    return {
+        "task_id": data.get("id") or task_dir.name,
+        "hermes_revision": revision if isinstance(revision, int) and not isinstance(revision, bool) else 0,
+        "entries": entries[-min(limit, 100):],
+    }
+
+
+def format_closure_timeline(value: dict[str, Any]) -> str:
+    lines = [
+        f"Timeline: {value.get('task_id')} @ r{value.get('hermes_revision')}",
+    ]
+    entries = value.get("entries") if isinstance(value.get("entries"), list) else []
+    if not entries:
+        lines.append("- no recorded closure events")
+        return "\n".join(lines)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        subject = entry.get("package_id") or entry.get("job_id")
+        suffix = f" [{subject}]" if subject else ""
+        lines.append(
+            f"- {entry.get('timestamp')} {entry.get('source')}:{entry.get('event')}{suffix}: "
+            f"{entry.get('summary')}"
+        )
+    return "\n".join(lines)
 
 
 def write_handoff(task_dir: Path, data: dict[str, Any], root: Path | None = None) -> Path:

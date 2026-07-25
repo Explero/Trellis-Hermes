@@ -1241,6 +1241,36 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(readTask(taskDir).meta.research_contract?.dataset).toBeUndefined();
     expect(readTask(taskDir).hermes_phase).toBe("blocked");
 
+    const pendingStatus = run(root, "status", "--json");
+    expect(pendingStatus.status).toBe(0);
+    const pending = JSON.parse(pendingStatus.stdout).pending_approvals;
+    expect(pending).toEqual([
+      expect.objectContaining({
+        field: "dataset",
+        task_revision: readTask(taskDir).hermes_revision,
+        requires_decision_record: true,
+        requires_human_approval: true,
+      }),
+    ]);
+    expect(run(root, "capsule").stdout).toContain("Pending approval: dataset");
+    const amendmentEvent = fs.readFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      "utf-8",
+    );
+    expect(amendmentEvent).toContain('"decision_requirement":"required"');
+    const legacyEvents = amendmentEvent.trim().split("\n").map((line) => JSON.parse(line));
+    delete legacyEvents.at(-1).decision_requirement;
+    fs.writeFileSync(
+      path.join(taskDir, "hermes", "task-events.jsonl"),
+      `${legacyEvents.map((event) => JSON.stringify(event)).join("\n")}\n`,
+    );
+    expect(JSON.parse(run(root, "status", "--json").stdout).pending_approvals).toEqual([
+      expect.objectContaining({
+        requires_decision_record: true,
+        requires_human_approval: true,
+      }),
+    ]);
+
     const amendmentRef = writeDecisionRecord(taskDir, "dataset-amendment.md");
 
     const approved = run(
@@ -1265,11 +1295,68 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(task.research_route).toBe("exploration");
     expect(task.research_change_fields).toEqual(["dataset"]);
     expect(task.grill_completed).toBe(false);
+    expect(JSON.parse(run(root, "status", "--json").stdout).pending_approvals).toEqual([]);
     expect(run(root, "validate").status).toBe(1);
     const decisionRef = writeDecisionRecord(taskDir);
     const grilled = run(root, "grill", "--complete", "--decision-ref", decisionRef);
     expect(grilled.status, grilled.stderr).toBe(0);
     expect(run(root, "validate").status).toBe(0);
+  });
+
+  it("shows a compact timeline without raw dispatch audit payloads", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    fs.writeFileSync(
+      path.join(taskDir, "hermes", "dispatch_audit.jsonl"),
+      `${JSON.stringify({
+        type: "dispatch_audit",
+        timestamp: "2026-07-25T12:00:00+00:00",
+        job_id: "job-7",
+        event: "result_confirmed",
+        decision: "RAW_DECISION_MUST_NOT_APPEAR\n+++ a/dispatch.log",
+        metrics: { raw_log: "DISPATCH_LOG_MUST_NOT_APPEAR" },
+      })}\n`,
+    );
+    const result = run(root, "timeline", "--json", "--limit", "2");
+    expect(result.status, result.stderr).toBe(0);
+    const timeline = JSON.parse(result.stdout);
+    expect(timeline.entries).toHaveLength(2);
+    expect(timeline.entries).toContainEqual(expect.objectContaining({
+      source: "dispatch",
+      event: "result_confirmed",
+      job_id: "job-7",
+      summary: "result confirmed",
+    }));
+    expect(result.stdout).not.toContain("DISPATCH_LOG_MUST_NOT_APPEAR");
+    expect(result.stdout).not.toContain("RAW_DECISION_MUST_NOT_APPEAR");
+    expect(result.stdout.length).toBeLessThan(1600);
+  });
+
+  it("does not expose amendment reasons or accept an invalid timeline limit", () => {
+    expect(plan(root, ["Result A"]).status).toBe(0);
+    expect(run(root, "validate").status).toBe(0);
+    const before = readTask(taskDir);
+    const eventPath = path.join(taskDir, "hermes", "task-events.jsonl");
+    const beforeEvents = fs.readFileSync(eventPath, "utf-8");
+    const rejected = run(root, "timeline", "--limit", "0");
+    expect(rejected.status).toBe(2);
+    expect(readTask(taskDir)).toEqual(before);
+    expect(fs.readFileSync(eventPath, "utf-8")).toBe(beforeEvents);
+
+    fs.appendFileSync(
+      eventPath,
+      `${JSON.stringify({
+        event_type: "plan_amended",
+        timestamp: "2026-07-25T12:01:00+00:00",
+        field: "dataset",
+        reason: "RAW_DIFF_MUST_NOT_APPEAR\n+++ a/secret.log\nFULL_LOG_MUST_NOT_APPEAR",
+      })}\n`,
+    );
+    const timeline = run(root, "timeline", "--json");
+    expect(timeline.status, timeline.stderr).toBe(0);
+    expect(timeline.stdout).toContain("plan amendment recorded: dataset");
+    expect(timeline.stdout).not.toContain("RAW_DIFF_MUST_NOT_APPEAR");
+    expect(timeline.stdout).not.toContain("FULL_LOG_MUST_NOT_APPEAR");
   });
 
   it("preserves the completed decision until a research amendment is applied", () => {
