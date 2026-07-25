@@ -38,10 +38,13 @@ project_doc_fallback_filenames = ["AGENTS.md"]
 # - max_concurrent_threads_per_session: keeps at most three bounded workers.
 # - min_wait_timeout_ms: 120000 ms = 2 min. A worker that needs longer must
 #   report progress through its task record instead of holding the coordinator.
+# - default_wait_timeout_ms must be at least the configured minimum; Codex
+#   rejects the project config at startup when its built-in default is lower.
 [features.multi_agent_v2]
 enabled = true
 max_concurrent_threads_per_session = 3
 min_wait_timeout_ms = 120000
+default_wait_timeout_ms = 120000
 
 # Native custom-agent dispatch uses the validated Hermes dispatch and Result
 # Envelope files. It works directly in the current project workspace.

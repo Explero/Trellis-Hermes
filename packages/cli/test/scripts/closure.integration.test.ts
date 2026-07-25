@@ -1306,11 +1306,20 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
   it("shows a compact timeline without raw dispatch audit payloads", () => {
     expect(plan(root, ["Result A"]).status).toBe(0);
     expect(run(root, "validate").status).toBe(0);
+    const latestTaskEvent = JSON.parse(
+      fs.readFileSync(path.join(taskDir, "hermes", "task-events.jsonl"), "utf-8")
+        .trim()
+        .split("\n")
+        .at(-1) ?? "{}",
+    ) as { timestamp?: string };
+    const dispatchTimestamp = new Date(
+      Date.parse(latestTaskEvent.timestamp ?? "1970-01-01T00:00:00Z") + 1_000,
+    ).toISOString();
     fs.writeFileSync(
       path.join(taskDir, "hermes", "dispatch_audit.jsonl"),
       `${JSON.stringify({
         type: "dispatch_audit",
-        timestamp: "2026-07-25T12:00:00+00:00",
+        timestamp: dispatchTimestamp,
         job_id: "job-7",
         event: "result_confirmed",
         decision: "RAW_DECISION_MUST_NOT_APPEAR\n+++ a/dispatch.log",

@@ -47,6 +47,8 @@ const LEGACY_CODEX_COMMENTS = new Set([
   "[agents].max_threads (codex will reject the combination).",
   "NOT auto-enable the feature without it.",
   "report progress through its task record instead of holding the coordinator.",
+  "default_wait_timeout_ms must be at least the configured minimum; Codex",
+  "rejects the project config at startup when its built-in default is lower.",
   "short for Trellis subagents that routinely take 2-10 min. Hard",
   "ceiling is 3,600,000 (1 h).",
   "Native custom-agent dispatch cannot mechanically replace or validate the",
@@ -66,6 +68,7 @@ const LEGACY_CODEX_TABLE_VALUES = new Map<string, Set<string>>([
       "min_wait_timeout_ms = 480000",
       "max_concurrent_threads_per_session = 3",
       "min_wait_timeout_ms = 120000",
+      "default_wait_timeout_ms = 120000",
     ]),
   ],
   [
@@ -93,7 +96,8 @@ function isLegacyCodexComment(comment: string | null): boolean {
     comment.startsWith("`wait` tool") ||
     comment.startsWith("`enabled = true`") ||
     comment.startsWith("- max_concurrent_threads_per_session:") ||
-    comment.startsWith("- min_wait_timeout_ms:")
+    comment.startsWith("- min_wait_timeout_ms:") ||
+    comment.startsWith("- default_wait_timeout_ms")
   );
 }
 
