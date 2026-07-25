@@ -355,7 +355,8 @@ describe("update() integration", () => {
       .replace(
         "max_concurrent_threads_per_session = 3",
         "max_concurrent_threads_per_session = 1",
-      );
+      )
+      .replace("default_wait_timeout_ms = 120000\n", "");
     fs.writeFileSync(configPath, customized);
 
     await update({});
@@ -363,6 +364,7 @@ describe("update() integration", () => {
     const updated = fs.readFileSync(configPath, "utf-8");
     expect(updated).toContain('model = "gpt-5.6-custom"');
     expect(updated).toContain("max_concurrent_threads_per_session = 3");
+    expect(updated).toContain("default_wait_timeout_ms = 120000");
     expect(readHashesV2(hashFilePath())[configRelative]).toBe(
       computeHash(updated),
     );

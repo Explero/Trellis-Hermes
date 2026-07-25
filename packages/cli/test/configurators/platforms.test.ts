@@ -354,6 +354,7 @@ describe("configurePlatform", () => {
     const written = fs.readFileSync(configPath, "utf-8");
     expect(written).toContain('model = "gpt-5.6-custom"');
     expect(written).toContain("max_concurrent_threads_per_session = 3");
+    expect(written).toContain("default_wait_timeout_ms = 120000");
   });
 
   it("configurePlatform('codex') adds managed settings to an unmarked user config", async () => {

@@ -123,6 +123,15 @@ describe("codex getConfigTemplate", () => {
     expect(config.content).toContain("# TRELLIS:CODEX_MODEL_DEFAULTS:END");
     expect(config.content).toContain('native_authority = "protocol"');
     expect(config.content).not.toContain("strict_authority");
+
+    const minimum = Number(
+      config.content.match(/min_wait_timeout_ms\s*=\s*(\d+)/)?.[1],
+    );
+    const defaultWait = Number(
+      config.content.match(/default_wait_timeout_ms\s*=\s*(\d+)/)?.[1],
+    );
+    expect(minimum).toBeGreaterThan(0);
+    expect(defaultWait).toBeGreaterThanOrEqual(minimum);
   });
 });
 
