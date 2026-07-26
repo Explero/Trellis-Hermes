@@ -228,6 +228,9 @@ def closure_defaults(mode: str = "lean") -> dict[str, Any]:
         "blockers": [],
         "repair_count": 0,
         "max_repair_count": default_repair_limit(mode),
+        "plan_revision": 0,
+        "state_revision": 0,
+        "task_revision": 0,
         "hermes_revision": 0,
         "plan_anchor": None,
         "confirmed_dispatches": [],
@@ -239,7 +242,11 @@ def ensure_closure_defaults(data: dict[str, Any], mode: str | None = None) -> No
     if selected_mode not in CLOSURE_MODES:
         selected_mode = "lean"
     defaults = closure_defaults(selected_mode)
+    # Revisions need legacy-aware defaults, so do not insert zeroes before
+    # reading an older task that only has hermes_revision/task_revision.
     for key, value in defaults.items():
+        if key in {"plan_revision", "state_revision", "task_revision", "hermes_revision"}:
+            continue
         if key not in data:
             data[key] = deepcopy(value)
     constraints = data.get("constraints")
@@ -251,6 +258,54 @@ def ensure_closure_defaults(data: dict[str, Any], mode: str | None = None) -> No
     data["closure_mode"] = selected_mode
     if not isinstance(data.get("max_repair_count"), int):
         data["max_repair_count"] = default_repair_limit(selected_mode)
+    inherited_plan_revision = plan_revision(data)
+    inherited_state_revision = state_revision(data)
+    data.setdefault("plan_revision", inherited_plan_revision)
+    data.setdefault("state_revision", inherited_state_revision)
+    data.setdefault("task_revision", inherited_plan_revision)
+    data.setdefault("hermes_revision", inherited_state_revision)
+
+
+def _valid_revision(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def plan_revision(data: dict[str, Any]) -> int:
+    """Read the plan revision while accepting pre-split task records."""
+    for field in ("plan_revision", "task_revision", "hermes_revision"):
+        value = data.get(field)
+        if _valid_revision(value):
+            assert isinstance(value, int)
+            return value
+    return 0
+
+
+def state_revision(data: dict[str, Any]) -> int:
+    """Read the mutable-state revision while accepting pre-split task records."""
+    for field in ("state_revision", "hermes_revision", "plan_revision", "task_revision"):
+        value = data.get(field)
+        if _valid_revision(value):
+            assert isinstance(value, int)
+            return value
+    return 0
+
+
+def _plan_revision_snapshot(data: dict[str, Any], task_dir: Path) -> dict[str, Any]:
+    anchor = data.get("plan_anchor")
+    anchor_identity = (
+        {
+            key: anchor.get(key)
+            for key in ("schema", "id", "hash", "projection")
+        }
+        if isinstance(anchor, dict)
+        else anchor
+    )
+    return {
+        "projection": plan_anchor_projection(data, task_dir),
+        "plan_anchor": anchor_identity,
+        "grill_completed": data.get("grill_completed") is True,
+        "pending_plan_projection": data.get(PENDING_PLAN_PROJECTION_FIELD),
+    }
 
 
 def resolve_closure_task(
@@ -285,20 +340,42 @@ def save_task(
         with task_state_lock(task_dir):
             save_task(task_dir, data, lock_held=True)
         return
-    revision = data.get("hermes_revision", 0)
-    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
-        raise ClosureError("hermes_revision must be a non-negative integer")
     current = read_json(task_dir / FILE_TASK_JSON)
     if not isinstance(current, dict):
         raise ClosureError("failed to read current task.json under task lock")
-    current_revision = current.get("hermes_revision", 0)
-    if current_revision != revision:
+    expected_state_revision = state_revision(data)
+    current_state_revision = state_revision(current)
+    expected_plan_revision = plan_revision(data)
+    current_plan_revision = plan_revision(current)
+    if current_state_revision != expected_state_revision:
         raise ClosureError(
-            f"stale task revision: expected {revision}, current {current_revision}"
+            "stale task revision: "
+            f"expected state {expected_state_revision}, current {current_state_revision}"
         )
-    data["hermes_revision"] = revision + 1
+    if current_plan_revision != expected_plan_revision:
+        raise ClosureError(
+            "stale task revision: "
+            f"expected plan {expected_plan_revision}, current {current_plan_revision}"
+        )
+    previous_revisions = {
+        field: data.get(field)
+        for field in ("plan_revision", "state_revision", "task_revision", "hermes_revision")
+    }
+    next_plan_revision = current_plan_revision + int(
+        _plan_revision_snapshot(current, task_dir) != _plan_revision_snapshot(data, task_dir)
+    )
+    next_state_revision = current_state_revision + 1
+    data["plan_revision"] = next_plan_revision
+    data["state_revision"] = next_state_revision
+    data["task_revision"] = next_plan_revision
+    # Keep the old field as a state-change counter for legacy readers.
+    data["hermes_revision"] = next_state_revision
     if not write_json_atomic(task_dir / FILE_TASK_JSON, data):
-        data["hermes_revision"] = revision
+        for field, value in previous_revisions.items():
+            if value is None:
+                data.pop(field, None)
+            else:
+                data[field] = value
         raise ClosureError("failed to write task.json")
 
 
@@ -451,6 +528,62 @@ def closure_constraints(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def closure_gate_status(task_dir: Path, data: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Return the compact, actionable gates shown before work is dispatched."""
+    phase = str(data.get("hermes_phase") or "planning")
+    anchor = plan_anchor_status(data, task_dir)
+    exploration_needs_grill = (
+        research_route(data) == "exploration"
+        and data.get("grill_completed") is not True
+    )
+    has_blockers = phase == "blocked" or bool(_string_list(data.get("blockers")))
+    closed = phase == "closed" or data.get("closure_state") == "closed"
+    if closed:
+        return {
+            "literature_research": {"status": "blocked", "unblock": "Reopen or create a new task before research."},
+            "formal_execution": {"status": "blocked", "unblock": "Reopen or create a new task before execution."},
+            "formal_review": {"status": "blocked", "unblock": "Reopen or create a new task before review."},
+        }
+
+    literature = {
+        "status": "allowed",
+        "unblock": "Use a scoped researcher dispatch and save only task research artifacts.",
+    }
+    if has_blockers:
+        unblock = "Resolve the recorded blocker or record an approved closure amendment."
+    elif exploration_needs_grill:
+        unblock = "Complete the exploration grill, then run closure.py validate."
+    elif anchor["status"] == "missing":
+        unblock = "Run closure.py validate to create a plan anchor."
+    elif anchor["status"] != "clean":
+        unblock = "Record an approved closure.py amend, then run closure.py validate."
+    elif phase == "planning":
+        unblock = "Run closure.py validate to enter the ready phase."
+    else:
+        unblock = "Start or continue the current work package."
+    formal_status = "allowed" if (
+        anchor["status"] == "clean"
+        and not exploration_needs_grill
+        and not has_blockers
+        and phase in {"ready", "running", "review"}
+    ) else "blocked"
+    execution_unblock = (
+        "No unblock required; follow the current work package contract."
+        if formal_status == "allowed"
+        else unblock
+    )
+    review_unblock = (
+        "No unblock required; bind review to the current artifacts and evidence."
+        if formal_status == "allowed"
+        else unblock
+    )
+    return {
+        "literature_research": literature,
+        "formal_execution": {"status": formal_status, "unblock": execution_unblock},
+        "formal_review": {"status": formal_status, "unblock": review_unblock},
+    }
+
+
 def plan_anchor_status(
     data: dict[str, Any],
     task_dir: Path | None = None,
@@ -585,8 +718,7 @@ def create_plan_anchor(
     """Freeze the validated plan while keeping task.json as the live state."""
     projection = plan_anchor_projection(data, task_dir)
     digest = _plan_anchor_hash(projection)
-    revision = data.get("hermes_revision", 0)
-    next_revision = revision + 1 if isinstance(revision, int) and not isinstance(revision, bool) else 0
+    next_revision = plan_revision(data) + 1
     return {
         "schema": PLAN_ANCHOR_SCHEMA,
         "id": f"pa-{digest.removeprefix('sha256:')[:16]}",
@@ -1397,8 +1529,18 @@ def validate_closure(
         value = data.get(field)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             errors.append(f"{field} must be a non-negative integer")
-    revision = data.get("hermes_revision", 0)
-    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+    for field in ("plan_revision", "state_revision"):
+        if field in data and not _valid_revision(data.get(field)):
+            errors.append(f"{field} must be a non-negative integer")
+    if "task_revision" in data and data.get("task_revision") != plan_revision(data):
+        errors.append("task_revision must equal plan_revision")
+    if (
+        "state_revision" in data
+        and "hermes_revision" in data
+        and data.get("state_revision") != data.get("hermes_revision")
+    ):
+        errors.append("state_revision must equal hermes_revision")
+    if "hermes_revision" in data and not _valid_revision(data.get("hermes_revision")):
         errors.append("hermes_revision must be a non-negative integer")
     if not str(data.get("intent") or "").strip():
         errors.append("intent is required")
@@ -2411,7 +2553,7 @@ def close_task(
         current = read_json(task_dir / FILE_TASK_JSON)
         if not isinstance(current, dict):
             raise ClosureError("cannot read task.json while closing")
-        if current.get("hermes_revision", 0) != data.get("hermes_revision", 0):
+        if state_revision(current) != state_revision(data):
             raise ClosureError("task changed while close was being prepared; rerun audit")
         if current.get("closure_state") == "closed" and current.get("hermes_phase") == "closed":
             data.clear()
@@ -2491,48 +2633,67 @@ def build_capsule(task_dir: Path, data: dict[str, Any], root: Path | None = None
             current = package_by_id(data, str(current_id))
         except ClosureError:
             current = None
-    scope = _compact_list(_string_list(data.get("in_scope")), 2)
-    excluded = _compact_list(_string_list(data.get("out_of_scope")), 2)
-    blockers = _compact_list(_string_list(data.get("blockers")), 2)
+    scope = _compact_list(_string_list(data.get("in_scope")), 2, 52)
+    excluded = _compact_list(_string_list(data.get("out_of_scope")), 2, 52)
+    blockers = _compact_list(_string_list(data.get("blockers")), 2, 65)
     constraints = closure_constraints(data)
     anchor = plan_anchor_status(data, task_dir)
+    gates = closure_gate_status(task_dir, data)
     anchor_label = anchor["id"] or "unvalidated"
     anchor_state = anchor["status"]
     pending_approvals = pending_approval_summaries(task_dir, data)
-    lines = [
-        f"Task: {data.get('id') or task_dir.name} | {data.get('title') or task_dir.name}",
-        f"Intent: {_clip(str(data.get('intent') or data.get('description') or ''), 180)}",
+    head = [
+        "Task: " + _clip(
+            f"{data.get('id') or task_dir.name} | {data.get('title') or task_dir.name}",
+            82,
+        ),
+        f"Intent: {_clip(str(data.get('intent') or data.get('description') or ''), 92)}",
         f"Scope: {scope or '-'} | Out: {excluded or '-'}",
         f"Mode/Phase: {data.get('closure_mode', 'lean')} / {data.get('hermes_phase', 'planning')}",
     ]
+    optional: list[str] = []
     if pending_approvals:
         pending = pending_approvals[0]
         requirements = "+".join(pending["requirements"])
-        lines.append(
+        optional.append(
             "Pending approval: "
             + f"{pending['field']} @ r{pending['task_revision']}; {requirements}; "
-            + _clip(pending["recovery_condition"], 180)
+            + _clip(pending["recovery_condition"], 90)
         )
-    lines.extend([
+    optional.extend([
         f"Plan anchor: {anchor_label} / {anchor_state}",
-        "Definition: " + _compact_list(_string_list(data.get("definition_of_done")), 2, 220),
-        research_route_summary(data),
-        "Route rule: " + research_route_rule(data),
-        f"Verify: {constraints['validation_level']} | Excluded platforms: {_compact_list(constraints['excluded_platforms'], 2) or '-'}",
-        f"Current: {current_id or '-'}" + (f" - {_clip(str(current.get('outcome') or ''), 140)}" if current else ""),
+        "Gates: literature " + gates["literature_research"]["status"]
+        + "; execution " + gates["formal_execution"]["status"]
+        + "; review " + gates["formal_review"]["status"],
+        "Gate unblock: " + _clip(gates["formal_execution"]["unblock"], 90),
+        _clip(research_route_summary(data), 110),
+        "Route rule: " + _clip(research_route_rule(data), 90),
+        f"Verify: {constraints['validation_level']} | Excluded: {_compact_list(constraints['excluded_platforms'], 2, 50) or '-'}",
     ])
+    tail = [
+        "Definition: " + _compact_list(_string_list(data.get("definition_of_done")), 2, 88),
+        "Current: " + _clip(
+            f"{current_id or '-'}" + (f" - {current.get('outcome') or ''}" if current else ""),
+            82,
+        ),
+    ]
     if current:
-        lines.append("Done when: " + _compact_list(_string_list(current.get("done_when")), 3, 240))
+        tail.append("Done when: " + _compact_list(_string_list(current.get("done_when")), 3, 92))
     decision_ref = data.get("decision_ref")
     if isinstance(decision_ref, str) and decision_ref.strip():
-        lines.append("Decision ref: " + _clip(decision_ref.strip(), 180))
-    lines.append(f"Next: {_clip(closure_next_action(data), 180)}")
-    lines.append(f"Blockers: {blockers or '-'}")
+        optional.append("Decision ref: " + _clip(decision_ref.strip(), 80))
+    tail.append(f"Next: {_clip(closure_next_action(data), 82)}")
+    tail.append(f"Blockers: {blockers or '-'}")
     refs = _context_refs(task_dir, data, root or get_repo_root())[:3]
     if refs:
-        lines.append("Refs: " + ", ".join(refs))
-    capsule = "\n".join(lines)
-    return capsule if len(capsule) <= 1000 else capsule[:997].rstrip() + "..."
+        tail.append("Refs: " + _clip(", ".join(_clip(ref, 52) for ref in refs), 118))
+    lines = [*head, *tail]
+    for line in optional:
+        candidate = [*head, line, *lines[len(head):]]
+        if len("\n".join(candidate)) <= 1000:
+            lines = candidate
+            head.append(line)
+    return "\n".join(lines)
 
 
 def pending_approval_summaries(task_dir: Path, data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2550,9 +2711,7 @@ def pending_approval_summaries(task_dir: Path, data: dict[str, Any]) -> list[dic
         if isinstance(field, str) and field.strip():
             latest_by_field[field] = event
 
-    revision = data.get("hermes_revision", 0)
-    if not isinstance(revision, int) or isinstance(revision, bool):
-        revision = 0
+    revision = plan_revision(data)
     pending: list[dict[str, Any]] = []
     for event in latest_by_field.values():
         if event.get("applied") is not False:
@@ -2667,17 +2826,19 @@ def closure_timeline(
             }
         )
     entries.sort(key=lambda item: (str(item["timestamp"]), str(item["source"]), str(item["event"])))
-    revision = data.get("hermes_revision", 0)
     return {
         "task_id": data.get("id") or task_dir.name,
-        "hermes_revision": revision if isinstance(revision, int) and not isinstance(revision, bool) else 0,
+        "plan_revision": plan_revision(data),
+        "state_revision": state_revision(data),
+        "task_revision": plan_revision(data),
+        "hermes_revision": state_revision(data),
         "entries": entries[-min(limit, 100):],
     }
 
 
 def format_closure_timeline(value: dict[str, Any]) -> str:
     lines = [
-        f"Timeline: {value.get('task_id')} @ r{value.get('hermes_revision')}",
+        f"Timeline: {value.get('task_id')} @ plan r{value.get('plan_revision', value.get('task_revision', 0))}",
     ]
     entries = value.get("entries") if isinstance(value.get("entries"), list) else []
     if not entries:
@@ -2695,9 +2856,15 @@ def format_closure_timeline(value: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_handoff(task_dir: Path, data: dict[str, Any], root: Path | None = None) -> Path:
-    revision = data.get("hermes_revision", 0)
-    revision_text = str(revision) if isinstance(revision, int) and not isinstance(revision, bool) else "unknown"
+def write_handoff(
+    task_dir: Path,
+    data: dict[str, Any],
+    root: Path | None = None,
+    *,
+    additional_changed_files: list[str] | None = None,
+) -> Path:
+    plan_revision_text = str(plan_revision(data))
+    state_revision_text = str(state_revision(data))
     packages = [item for item in data.get("work_packages") or [] if isinstance(item, dict)]
     completed = [str(item.get("id")) for item in packages if item.get("status") == "done"]
     evidence = _dedupe([
@@ -2706,14 +2873,21 @@ def write_handoff(task_dir: Path, data: dict[str, Any], root: Path | None = None
         for ref in _string_list(item.get("evidence_refs"))
     ])
     changed, integrity_warnings = _task_changed_file_records(task_dir, data)
+    changed = _dedupe([*changed, *(additional_changed_files or [])])[:20]
     failed_attempts = _recent_event_reasons(task_dir, {"package_blocked", "repair_started"})
     anchor = plan_anchor_status(data, task_dir)
     content = "\n".join(
         [
             "# Task Handoff",
             "",
+            "## Plan Revision",
+            plan_revision_text,
+            "",
+            "## State Revision",
+            state_revision_text,
+            "",
             "## Task Revision",
-            revision_text,
+            state_revision_text,
             "",
             "## Current Goal",
             str(data.get("intent") or data.get("title") or "-"),
@@ -3384,7 +3558,7 @@ def _task_changed_file_records(task_dir: Path, data: dict[str, Any]) -> tuple[li
     files: list[str] = []
     integrity_warnings: list[str] = []
     confirmed = set(_string_list(data.get("confirmed_dispatches")))
-    current_revision = data.get("hermes_revision")
+    current_state_revision = state_revision(data)
     for result_path in sorted((task_dir / "hermes" / "dispatches").glob("*.result.json")):
         value = read_json(result_path)
         if not isinstance(value, dict):
@@ -3393,19 +3567,22 @@ def _task_changed_file_records(task_dir: Path, data: dict[str, Any]) -> tuple[li
         if value.get("job_id") != job_id or job_id not in confirmed:
             continue
         dispatch = read_json(task_dir / "hermes" / "dispatches" / f"{job_id}.dispatch.json")
-        confirmed_revision = dispatch.get("confirmed_revision") if isinstance(dispatch, dict) else None
+        confirmed_revision = dispatch.get("confirmed_state_revision", dispatch.get("confirmed_revision")) if isinstance(dispatch, dict) else None
+        dispatch_plan_revision = (
+            plan_revision(dispatch)
+            if isinstance(dispatch, dict)
+            else 0
+        )
         if (
             not isinstance(dispatch, dict)
             or dispatch.get("job_id") != job_id
             or dispatch.get("status") != "confirmed"
             or value.get("status") != "success"
             or value.get("confirmed") is not True
-            or value.get("task_revision") != dispatch.get("hermes_revision")
+            or value.get("task_revision") != dispatch_plan_revision
             or not isinstance(confirmed_revision, int)
             or isinstance(confirmed_revision, bool)
-            or not isinstance(current_revision, int)
-            or isinstance(current_revision, bool)
-            or confirmed_revision > current_revision
+            or confirmed_revision > current_state_revision
         ):
             continue
         expected_hash = dispatch.get("result_sha256")

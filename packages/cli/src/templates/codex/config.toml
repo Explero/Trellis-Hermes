@@ -45,9 +45,4 @@ enabled = true
 max_concurrent_threads_per_session = 3
 min_wait_timeout_ms = 120000
 default_wait_timeout_ms = 120000
-
-# Native custom-agent dispatch uses the validated Hermes dispatch and Result
-# Envelope files. It works directly in the current project workspace.
-[hermes.context_firewall]
-native_authority = "protocol"
 # TRELLIS:CODEX_TABLES:END

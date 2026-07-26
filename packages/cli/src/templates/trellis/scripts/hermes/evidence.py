@@ -104,10 +104,13 @@ def build_summary(root: Path, task: str) -> tuple[dict[str, Any], list[str]]:
             }
         )
 
-    validation_errors = [
-        *validate_records(artifact_path, "artifact"),
-        *validate_records(evidence_path, "evidence"),
-    ]
+    validation_errors = list(validate_records(evidence_path, "evidence"))
+    if artifact_path.exists():
+        validation_errors.extend(validate_records(artifact_path, "artifact"))
+    elif referenced_artifacts:
+        validation_errors.append(
+            "artifact ledger is missing while evidence records reference artifacts"
+        )
     if manifest_path.exists():
         validation_errors.extend(validate_records(manifest_path, "run_manifest"))
     validation_errors = list(dict.fromkeys(validation_errors))

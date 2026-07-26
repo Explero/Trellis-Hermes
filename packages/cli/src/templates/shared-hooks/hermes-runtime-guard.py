@@ -1229,9 +1229,14 @@ def guard_tool_input_permissions(
         invalid_targets = [
             target
             for target in target_files
-            if not any(target == item or target.startswith(item + "/") for item in roots)
+            if not any(target.startswith(item + "/") for item in roots)
         ]
         if invalid_targets:
+            if role == "researcher":
+                return (
+                    "Hermes Runtime: researcher writes are limited to allowed task research artifacts; "
+                    "do not modify code, runs, results, claims, approvals, or task state."
+                )
             return (
                 f"Hermes Runtime: {role or 'unknown'} cannot write implementation files; "
                 "use the role's task-scoped record directory or delegate to coder."

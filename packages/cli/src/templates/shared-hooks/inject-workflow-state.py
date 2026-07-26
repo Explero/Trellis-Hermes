@@ -262,18 +262,20 @@ def _handoff_state(task_dir: Path, current_revision: int) -> tuple[str, str | No
         content = handoff.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return "unreadable", None
-    match = re.search(r"(?m)^##\s+Task Revision\s*\n\s*(\d+)\s*$", content)
+    match = re.search(r"(?m)^##\s+State Revision\s*\n\s*(\d+)\s*$", content)
+    if match is None:
+        match = re.search(r"(?m)^##\s+Task Revision\s*\n\s*(\d+)\s*$", content)
     if match is None:
         return (
             f"legacy:{stamp}",
-            "Legacy HANDOFF.md has no Task Revision. It is only a recovery hint; task.json and the Task Capsule remain authoritative.",
+            "Legacy HANDOFF.md has no Task Revision or State Revision. It is only a recovery hint; task.json and the Task Capsule remain authoritative.",
         )
     handoff_revision = int(match.group(1))
     if handoff_revision != current_revision:
         relation = "older than" if handoff_revision < current_revision else "newer than"
         return (
             f"stale:{handoff_revision}:{stamp}",
-            "HANDOFF.md is stale: Task Revision "
+            "HANDOFF.md is stale: State Revision "
             f"{handoff_revision} is {relation} current revision {current_revision}. "
             "Use task.json and the Task Capsule; do not read the handoff body as current state.",
         )
@@ -324,6 +326,7 @@ def _closure_turn_context(root: Path, input_data: dict) -> tuple[str, str | None
             research_route_rule,
             research_route_summary,
             skill_route_guidance,
+            state_revision,
         )
         from common.lifecycle import reconcile_task_lifecycle  # type: ignore[import-not-found]
     except Exception:
@@ -344,7 +347,7 @@ def _closure_turn_context(root: Path, input_data: dict) -> tuple[str, str | None
         # task requires explicit repair through the closure CLI.
         pass
     task_id = str(data.get("id") or task_dir.name)
-    revision = data.get("hermes_revision", 0)
+    revision = state_revision(data)
     phase = str(data.get("hermes_phase") or "planning")
     next_action = closure_next_action(data)
     route_summary = research_route_summary(data)

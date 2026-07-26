@@ -68,6 +68,9 @@ class TaskData(TypedDict, total=False):
     blockers: list[str]
     repair_count: int
     max_repair_count: int
+    plan_revision: int
+    state_revision: int
+    task_revision: int
     hermes_revision: int
     confirmed_dispatches: list[str]
 

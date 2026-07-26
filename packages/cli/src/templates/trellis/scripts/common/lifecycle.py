@@ -15,7 +15,9 @@ from .closure import (
     create_plan_anchor,
     is_closure_task,
     plan_anchor_status,
+    plan_revision,
     save_task,
+    state_revision,
     task_state_lock,
 )
 from .config import get_task_lifecycle_enabled
@@ -275,7 +277,10 @@ def _result(
         "changed": bool(changed_fields),
         "changed_fields": changed_fields,
         "issues": issues,
-        "hermes_revision": data.get("hermes_revision"),
+        "plan_revision": plan_revision(data),
+        "state_revision": state_revision(data),
+        "task_revision": plan_revision(data),
+        "hermes_revision": state_revision(data),
         "hermes_phase": data.get("hermes_phase"),
         "current_work_package": data.get("current_work_package"),
         "next_action": data.get("next_action"),

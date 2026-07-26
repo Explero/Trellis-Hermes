@@ -9,7 +9,10 @@ const LEGACY_MODEL_LINE = /^\s*model\s*=\s*"gpt-5\.6-sol"\s*$/;
 const LEGACY_REASONING_LINE = /^\s*model_reasoning_effort\s*=\s*"high"\s*$/;
 const MODEL_ASSIGNMENT = /^\s*model\s*=/;
 const REASONING_ASSIGNMENT = /^\s*model_reasoning_effort\s*=/;
-const TABLE_HEADER = /^\s*\[\[?[^\]]+\]\]?\s*(?:#.*)?$/;
+const TOML_TABLE_HEADER = /^\s*(\[\[[^[\]\r\n]+\]\]|\[[^[\]\r\n]+\])\s*(#.*)?$/;
+const MULTI_AGENT_TABLE = "[features.multi_agent_v2]";
+const LEGACY_HERMES_TABLE = "[hermes.context_firewall]";
+const SIMPLE_DOTTED_KEY = /^[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*$/;
 
 export interface CodexConfigMergeResult {
   content: string;
@@ -26,6 +29,332 @@ interface TopLevelModelAssignment {
   index: number;
   line: string;
   kind: "model" | "reasoning";
+}
+
+interface TomlTableHeader {
+  canonical: string;
+  index: number;
+}
+
+interface TomlTableScan {
+  lines: string[];
+  headers: TomlTableHeader[];
+  outsideMultiline: boolean[];
+  ambiguous: boolean;
+}
+
+interface TableLineRange {
+  lines: string[];
+  outsideMultiline: boolean[];
+  start: number;
+  end: number;
+  header: TomlTableHeader;
+}
+
+type TomlMultilineString = "basic" | "literal";
+
+function canonicalTableHeader(header: string): string | null {
+  const array = header.startsWith("[[");
+  const offset = array ? 2 : 1;
+  const body = header.slice(offset, -offset).trim();
+  if (!SIMPLE_DOTTED_KEY.test(body)) return null;
+
+  const canonicalBody = body
+    .split(".")
+    .map((part) => part.trim())
+    .join(".");
+  return array ? `[[${canonicalBody}]]` : `[${canonicalBody}]`;
+}
+
+function isTrellisMarker(line: string): boolean {
+  const trimmed = line.trim();
+  return [
+    CODEX_CONFIG_BLOCK_START,
+    CODEX_CONFIG_BLOCK_END,
+    CODEX_MODEL_BLOCK_START,
+    CODEX_MODEL_BLOCK_END,
+    CODEX_TABLES_BLOCK_START,
+    CODEX_TABLES_BLOCK_END,
+  ].includes(trimmed);
+}
+
+function isEscaped(line: string, index: number): boolean {
+  let backslashes = 0;
+  for (
+    let cursor = index - 1;
+    cursor >= 0 && line[cursor] === "\\";
+    cursor -= 1
+  ) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function scanTomlStringLine(
+  line: string,
+  initialState: TomlMultilineString | null,
+): { state: TomlMultilineString | null; ambiguous: boolean } {
+  let state = initialState;
+  let index = 0;
+
+  while (index < line.length) {
+    if (state === "basic") {
+      if (line.startsWith('"""', index) && !isEscaped(line, index)) {
+        state = null;
+        index += 3;
+      } else {
+        index += 1;
+      }
+      continue;
+    }
+    if (state === "literal") {
+      if (line.startsWith("'''", index)) {
+        state = null;
+        index += 3;
+      } else {
+        index += 1;
+      }
+      continue;
+    }
+
+    if (line[index] === "#") break;
+    if (line.startsWith('"""', index)) {
+      state = "basic";
+      index += 3;
+      continue;
+    }
+    if (line.startsWith("'''", index)) {
+      state = "literal";
+      index += 3;
+      continue;
+    }
+    if (line[index] === '"') {
+      index += 1;
+      while (
+        index < line.length &&
+        (line[index] !== '"' || isEscaped(line, index))
+      ) {
+        index += 1;
+      }
+      if (index >= line.length) return { state, ambiguous: true };
+      index += 1;
+      continue;
+    }
+    if (line[index] === "'") {
+      const end = line.indexOf("'", index + 1);
+      if (end < 0) return { state, ambiguous: true };
+      index = end + 1;
+      continue;
+    }
+    index += 1;
+  }
+
+  return { state, ambiguous: false };
+}
+
+function scanTomlTables(content: string): TomlTableScan {
+  const lines = content.split(/\r?\n/);
+  const headers: TomlTableHeader[] = [];
+  const outsideMultiline: boolean[] = [];
+  let state: TomlMultilineString | null = null;
+  let ambiguous = false;
+
+  for (const [index, line] of lines.entries()) {
+    outsideMultiline[index] = state === null;
+    if (state === null) {
+      const header = line.match(TOML_TABLE_HEADER);
+      if (header) {
+        const canonical = canonicalTableHeader(header[1]);
+        if (canonical) {
+          headers.push({ canonical, index });
+        } else {
+          ambiguous = true;
+        }
+      } else if (/^\s*\[/.test(line)) {
+        ambiguous = true;
+      }
+    }
+
+    const scanned = scanTomlStringLine(line, state);
+    state = scanned.state;
+    ambiguous ||= scanned.ambiguous;
+  }
+
+  return {
+    lines,
+    headers,
+    outsideMultiline,
+    ambiguous: ambiguous || state !== null,
+  };
+}
+
+function tableRanges(scan: TomlTableScan, header: string): TableLineRange[] {
+  return scan.headers
+    .filter((item) => item.canonical === header)
+    .map((item) => {
+      const nextHeader = scan.headers.find(
+        (candidate) => candidate.index > item.index,
+      );
+      let end = nextHeader?.index ?? scan.lines.length;
+      for (let index = item.index + 1; index < end; index += 1) {
+        if (
+          scan.outsideMultiline[index] &&
+          isTrellisMarker(scan.lines[index])
+        ) {
+          end = index;
+          break;
+        }
+      }
+      return {
+        lines: scan.lines,
+        outsideMultiline: scan.outsideMultiline,
+        start: item.index,
+        end,
+        header: item,
+      };
+    });
+}
+
+function tableLineRange(
+  content: string,
+  header: string,
+): TableLineRange | null {
+  const scan = scanTomlTables(content);
+  const ranges = tableRanges(scan, header);
+  return !scan.ambiguous && ranges.length === 1 ? ranges[0] : null;
+}
+
+function replaceLines(content: string, lines: string[]): string {
+  const result = lines.join("\n");
+  return content.endsWith("\n") && !result.endsWith("\n")
+    ? `${result}\n`
+    : result;
+}
+
+function normalizedHermesTableValues(range: TableLineRange): string[] | null {
+  const values: string[] = [];
+  for (let index = range.start + 1; index < range.end; index += 1) {
+    if (!range.outsideMultiline[index]) return null;
+    const trimmed = range.lines[index].trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed.startsWith("#")) continue;
+    if (!/^native_authority\s*=\s*"protocol"\s*(?:#.*)?$/.test(trimmed)) {
+      return null;
+    }
+    values.push('native_authority = "protocol"');
+  }
+  return values;
+}
+
+function isLegacyHermesTable(range: TableLineRange): boolean {
+  const values = normalizedHermesTableValues(range);
+  return values?.length === 1;
+}
+
+function hasSimpleUniqueKeys(range: TableLineRange): boolean {
+  const keys = new Set<string>();
+  for (let index = range.start + 1; index < range.end; index += 1) {
+    if (!range.outsideMultiline[index]) return false;
+    const trimmed = range.lines[index].trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const assignment = trimmed.match(/^([A-Za-z0-9_-]+)\s*=/);
+    if (!assignment || keys.has(assignment[1])) return false;
+    keys.add(assignment[1]);
+  }
+  return true;
+}
+
+function hasUnambiguousManagedTables(content: string): boolean {
+  const scan = scanTomlTables(content);
+  return (
+    !scan.ambiguous &&
+    tableRanges(scan, MULTI_AGENT_TABLE).length <= 1 &&
+    tableRanges(scan, LEGACY_HERMES_TABLE).length <= 1 &&
+    tableRanges(scan, MULTI_AGENT_TABLE).every(hasSimpleUniqueKeys) &&
+    tableRanges(scan, LEGACY_HERMES_TABLE).every(hasSimpleUniqueKeys)
+  );
+}
+
+function hasOnlyRemovableHermesTable(content: string): boolean {
+  const scan = scanTomlTables(content);
+  const ranges = tableRanges(scan, LEGACY_HERMES_TABLE);
+  return (
+    !scan.ambiguous &&
+    ranges.length <= 1 &&
+    (ranges.length === 0 || isLegacyHermesTable(ranges[0]))
+  );
+}
+
+/** Remove only an exact historical Trellis Hermes table. */
+function removeLegacyHermesTable(content: string): string {
+  const range = tableLineRange(content, LEGACY_HERMES_TABLE);
+  if (!range || !isLegacyHermesTable(range)) return content;
+
+  const lines = [...range.lines];
+  lines.splice(range.start, range.end - range.start);
+  return replaceLines(content, lines);
+}
+
+/**
+ * Repair only the Codex wait-time invariant in an existing table. This keeps
+ * user-selected concurrency and timeout values while making legacy unmarked
+ * project configs loadable by current Codex releases.
+ */
+function repairMultiAgentWaitInvariant(content: string): string {
+  const range = tableLineRange(content, MULTI_AGENT_TABLE);
+  if (!range) return content;
+
+  const lines = [...range.lines];
+  const minimumPattern = /^(\s*min_wait_timeout_ms\s*=\s*)(\d+)(.*)$/;
+  const defaultPattern = /^(\s*default_wait_timeout_ms\s*=\s*)(\d+)(.*)$/;
+  let minimumIndex = -1;
+  let minimum = 0;
+  let defaultIndex = -1;
+  let defaultWait = 0;
+
+  for (let index = range.start + 1; index < range.end; index += 1) {
+    const minimumMatch = lines[index].match(minimumPattern);
+    if (minimumMatch) {
+      minimumIndex = index;
+      minimum = Number(minimumMatch[2]);
+    }
+    const defaultMatch = lines[index].match(defaultPattern);
+    if (defaultMatch) {
+      defaultIndex = index;
+      defaultWait = Number(defaultMatch[2]);
+    }
+  }
+
+  if (minimumIndex < 0 || !Number.isSafeInteger(minimum) || minimum <= 0) {
+    return content;
+  }
+  if (defaultIndex < 0) {
+    const indentation = lines[minimumIndex].match(/^\s*/)?.[0] ?? "";
+    lines.splice(
+      minimumIndex + 1,
+      0,
+      `${indentation}default_wait_timeout_ms = ${minimum}`,
+    );
+    return replaceLines(content, lines);
+  }
+  if (defaultWait >= minimum) return content;
+
+  const match = lines[defaultIndex].match(defaultPattern);
+  if (!match) return content;
+  lines[defaultIndex] = `${match[1]}${minimum}${match[3]}`;
+  return replaceLines(content, lines);
+}
+
+function normalizeLegacyCodexConfig(content: string): string {
+  return repairMultiAgentWaitInvariant(removeLegacyHermesTable(content));
+}
+
+function normalizeCodexConfigForComparison(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .join("\n")
+    .trim();
 }
 
 function markerRange(
@@ -71,14 +400,17 @@ function replaceRange(
 
 function topLevelModelAssignments(content: string): TopLevelModelAssignment[] {
   const assignments: TopLevelModelAssignment[] = [];
+  const scan = scanTomlTables(content);
+  if (scan.ambiguous) return assignments;
   let inTable = false;
 
-  for (const [index, line] of content.split(/\r?\n/).entries()) {
-    if (TABLE_HEADER.test(line)) {
+  const headerLines = new Set(scan.headers.map((header) => header.index));
+  for (const [index, line] of scan.lines.entries()) {
+    if (headerLines.has(index)) {
       inTable = true;
       continue;
     }
-    if (inTable) continue;
+    if (inTable || !scan.outsideMultiline[index]) continue;
     if (MODEL_ASSIGNMENT.test(line)) {
       assignments.push({ index, line, kind: "model" });
     } else if (REASONING_ASSIGNMENT.test(line)) {
@@ -206,16 +538,23 @@ function mergeWholeConfigBlock(
     nextBlock = preserveCustomModelBlock(nextBlock, existingBlock);
   }
 
-  const legacyWholeBlock = existingBlock
-    .split(/\r?\n/)
-    .some((line) => TABLE_HEADER.test(line));
+  const existingTables = scanTomlTables(existingBlock);
+  const legacyWholeBlock =
+    !existingTables.ambiguous && existingTables.headers.length > 0;
   const tables = markerRange(
     template,
     CODEX_TABLES_BLOCK_START,
     CODEX_TABLES_BLOCK_END,
   );
   if (legacyWholeBlock && tables) {
-    nextBlock += `\n\n${template.slice(tables.start, tables.end)}`;
+    const external = replaceRange(existing, current, "");
+    nextBlock += `\n\n${managedTablesForExisting(
+      template,
+      external,
+      existingBlock,
+    )}`;
+    const customHermes = preservedCustomHermesTable(existingBlock);
+    if (customHermes) nextBlock += `\n\n${customHermes}`;
   }
   return replaceRange(existing, current, nextBlock);
 }
@@ -232,60 +571,57 @@ function mergeTablesBlock(existing: string, template: string): string {
     CODEX_TABLES_BLOCK_END,
   );
   if (!current || !replacement) return existing;
-  return replaceRange(
-    existing,
-    current,
-    managedTablesForExisting(template, existing),
-  );
+  const currentBlock = existing.slice(current.start, current.end);
+  const external = replaceRange(existing, current, "");
+  let nextBlock = managedTablesForExisting(template, external, currentBlock);
+  const customHermes = preservedCustomHermesTable(currentBlock);
+  if (customHermes) nextBlock += `\n\n${customHermes}`;
+  return replaceRange(existing, current, nextBlock);
 }
 
 function tableHeaders(content: string): Set<string> {
-  return new Set(
-    content
-      .split(/\r?\n/)
-      .filter((line) => TABLE_HEADER.test(line))
-      .map((line) => line.trim()),
-  );
+  return new Set(scanTomlTables(content).headers.map((item) => item.canonical));
 }
 
-function managedTablesForExisting(template: string, existing: string): string {
+function rawTable(range: TableLineRange): string {
+  return range.lines.slice(range.start, range.end).join("\n").trimEnd();
+}
+
+function preservedCustomHermesTable(content: string): string | null {
+  const range = tableLineRange(content, LEGACY_HERMES_TABLE);
+  return range && !isLegacyHermesTable(range) ? rawTable(range) : null;
+}
+
+function managedTablesForExisting(
+  template: string,
+  external: string,
+  preserved = "",
+): string {
   const templateRange = markerRange(
     template,
     CODEX_TABLES_BLOCK_START,
     CODEX_TABLES_BLOCK_END,
   );
   if (!templateRange) return "";
-  const currentRange = markerRange(
-    existing,
-    CODEX_TABLES_BLOCK_START,
-    CODEX_TABLES_BLOCK_END,
-  );
-  const external = currentRange
-    ? replaceRange(existing, currentRange, "")
-    : existing;
   const existingHeaders = tableHeaders(external);
-  if (existingHeaders.size === 0) {
+  const preservedMultiAgent = tableLineRange(preserved, MULTI_AGENT_TABLE);
+  if (existingHeaders.size === 0 && !preservedMultiAgent) {
     return template.slice(templateRange.start, templateRange.end);
   }
 
-  const lines = template
-    .slice(templateRange.start, templateRange.end)
-    .split(/\r?\n/);
+  const templateBlock = template.slice(templateRange.start, templateRange.end);
+  const scan = scanTomlTables(templateBlock);
   const sections: string[][] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    if (!TABLE_HEADER.test(lines[index])) continue;
-    let end = index + 1;
-    while (
-      end < lines.length &&
-      !TABLE_HEADER.test(lines[end]) &&
-      lines[end] !== CODEX_TABLES_BLOCK_END
-    ) {
-      end += 1;
+  for (const header of scan.headers) {
+    const range = tableRanges(scan, header.canonical).find(
+      (item) => item.start === header.index,
+    );
+    if (!range || existingHeaders.has(header.canonical)) continue;
+    if (header.canonical === MULTI_AGENT_TABLE && preservedMultiAgent) {
+      sections.push(rawTable(preservedMultiAgent).split("\n"));
+    } else {
+      sections.push(scan.lines.slice(range.start, range.end));
     }
-    if (!existingHeaders.has(lines[index].trim())) {
-      sections.push(lines.slice(index, end));
-    }
-    index = end - 1;
   }
   return [
     CODEX_TABLES_BLOCK_START,
@@ -294,9 +630,9 @@ function managedTablesForExisting(template: string, existing: string): string {
   ].join("\n");
 }
 
-function firstTableLine(lines: string[]): number {
-  const index = lines.findIndex((line) => TABLE_HEADER.test(line));
-  return index < 0 ? lines.length : index;
+function firstTableLine(content: string): number {
+  const scan = scanTomlTables(content);
+  return scan.headers[0]?.index ?? scan.lines.length;
 }
 
 function withoutProjectDocDefault(block: string): string {
@@ -323,7 +659,7 @@ function mergeUnmarkedConfig(
   if (!topRange || !tablesRange) return null;
 
   const lines = existing.split(/\r?\n/);
-  const tableAt = firstTableLine(lines);
+  const tableAt = firstTableLine(existing);
   const userTop = lines.slice(0, tableAt).join("\n").trim();
   const userTables = lines.slice(tableAt).join("\n").trim();
   let managedTop = template.slice(topRange.start, topRange.end);
@@ -381,7 +717,9 @@ export function mergeTrellisCodexConfig(
 ): CodexConfigMergeResult {
   const wholeBlock = mergeWholeConfigBlock(existing, template);
   if (wholeBlock !== null) {
-    const merged = mergeTablesBlock(wholeBlock, template);
+    const merged = normalizeLegacyCodexConfig(
+      mergeTablesBlock(wholeBlock, template),
+    );
     return {
       content: merged,
       changed: merged !== existing,
@@ -391,9 +729,10 @@ export function mergeTrellisCodexConfig(
 
   const defaultsBlock = mergeModelDefaultsBlock(existing, template);
   if (defaultsBlock !== null) {
+    const normalized = normalizeLegacyCodexConfig(defaultsBlock);
     return {
-      content: defaultsBlock,
-      changed: defaultsBlock !== existing,
+      content: normalized,
+      changed: normalized !== existing,
       migratedLegacyDefaults: false,
     };
   }
@@ -404,16 +743,19 @@ export function mergeTrellisCodexConfig(
 
   const migrated = migrateLegacyDefaults(existing, template);
   if (migrated !== null) {
+    const normalized = normalizeLegacyCodexConfig(migrated);
     return {
-      content: migrated,
-      changed: migrated !== existing,
+      content: normalized,
+      changed: normalized !== existing,
       migratedLegacyDefaults: true,
     };
   }
   const merged = mergeUnmarkedConfig(existing, template);
+  const normalized =
+    merged === null ? existing : normalizeLegacyCodexConfig(merged);
   return {
-    content: merged ?? existing,
-    changed: merged !== null && merged !== existing,
+    content: normalized,
+    changed: normalized !== existing,
     migratedLegacyDefaults: false,
   };
 }
@@ -431,8 +773,23 @@ export function isTrellisCodexConfigMerge(
   existing: string,
   candidate: string,
 ): boolean {
+  if (
+    !hasUnambiguousManagedTables(existing) ||
+    !hasUnambiguousManagedTables(candidate) ||
+    !hasOnlyRemovableHermesTable(existing) ||
+    !hasOnlyRemovableHermesTable(candidate)
+  ) {
+    return false;
+  }
+
+  const comparableExisting = normalizeCodexConfigForComparison(
+    stripTrellisCodexConfig(normalizeLegacyCodexConfig(existing)),
+  );
+  const comparableCandidate = normalizeCodexConfigForComparison(
+    stripTrellisCodexConfig(candidate),
+  );
   return (
-    stripTrellisCodexConfig(existing) === stripTrellisCodexConfig(candidate) ||
+    comparableExisting === comparableCandidate ||
     isLegacyCodexDefaultMigration(existing, candidate)
   );
 }

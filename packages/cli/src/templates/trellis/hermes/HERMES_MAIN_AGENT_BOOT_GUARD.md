@@ -186,7 +186,7 @@ Each subagent must have:
 * a role;
 * a profile;
 * a task ID;
-* a bound `hermes_revision`;
+* a bound `plan_revision` and an informational `state_revision`;
 * the current work package for execution roles;
 * explicit input files;
 * explicit allowed files;
@@ -207,7 +207,9 @@ subagent_context_policy = validated_dispatch_only
 The main agent creates a validated dispatch and passes only its `job_id` to
 Claude Agent. Codex native dispatch is advisory; hooks and deterministic
 records provide the supported gates. The canonical body contains role/profile,
-revision, package, objective, and at most three refs within 2000 characters.
+plan revision, package, objective, and at most three refs. The 2000-character
+budget applies to the readable objective, while refs and permissions remain
+bounded structured fields.
 
 The subagent reads a referenced file only when the assignment needs it. Full
 PRDs, all historical reports, all events, all ledgers, and all specifications

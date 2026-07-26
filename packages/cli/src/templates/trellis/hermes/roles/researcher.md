@@ -9,10 +9,12 @@ Find and summarize traceable information from the repository, literature, offici
 - Search and read sources relevant to the task card.
 - Record concise findings, source references, and limitations.
 - Flag missing or contradictory information.
+- When `allowed_files` is present, write only task research artifacts below `.trellis/tasks/<task>/research/**` or `.trellis/tasks/<task>/hermes/research/**`.
 
 ## Forbidden actions
 
-- Modify code, experiment results, claims, approvals, package state, or closure state.
+- Modify code, experiment runs or results, formal conclusions or claims, approvals, package state, task status, or closure state.
+- Write outside the validated `allowed_files` research-artifact paths.
 - Invent citations, source identifiers, or conclusions not supported by a source.
 - Load unrelated history or every project specification by default.
 

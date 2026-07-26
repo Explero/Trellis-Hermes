@@ -8,7 +8,7 @@ You are the Hermes researcher. Do not spawn another sub-agent.
 
 Require one validated Hermes dispatch body with `job_id`, bound revision, `role: researcher:<profile>`, objective, and at most three refs.
 
-Read only sources needed by the active Profile. Return exactly the Result Envelope JSON with traceable refs, applicability limits, and uncertainties. Do not modify code, results, claims, approvals, package state, or closure state.
+Read only sources needed by the active Profile. Return exactly the Result Envelope JSON with traceable refs, applicability limits, and uncertainties. You may write only allowed_files below the current task's research/** or hermes/research/** directories. Do not modify code, experiment runs or results, formal conclusions or claims, approvals, package state, task status, or closure state.
 """
 
 [features]

@@ -15,12 +15,15 @@ from typing import Any
 
 from .closure import (
     ClosureError,
+    closure_gate_status,
     closure_constraints,
     is_closure_task,
     now_utc,
     package_by_id,
     plan_anchor_status,
+    plan_revision,
     save_task,
+    state_revision,
     task_state_lock,
     write_handoff,
 )
@@ -121,6 +124,8 @@ RESULT_FIELDS = {
     "schema",
     "schema_version",
     "job_id",
+    "plan_revision",
+    "state_revision",
     "task_revision",
     "role",
     "profile",
@@ -195,11 +200,9 @@ def create_dispatch(
 ) -> tuple[dict[str, Any], list[str]]:
     if not is_closure_task(task):
         raise DispatchError("not_hermes_task", "dispatch is available only for Hermes closure tasks")
-    revision = _task_revision(task)
+    task_plan_revision = _plan_revision(task)
+    task_state_revision = _state_revision(task)
     anchor = plan_anchor_status(task, task_dir)
-    if anchor["status"] in {"drifted", "invalid"}:
-        changed = ", ".join(anchor["differences"][:3]) or "plan contract"
-        raise DispatchError("plan_drift", f"plan anchor drift detected: {changed}; record an approved amendment")
     objective = _required_text(spec.get("objective"), "objective")
     _check_sensitive_text(objective, "objective")
     try:
@@ -216,6 +219,10 @@ def create_dispatch(
 
     role = normalized.role
     profile = normalized.profile
+    if anchor["status"] in {"drifted", "invalid"} and role not in {"planner", "researcher"}:
+        changed = ", ".join(anchor["differences"][:3]) or "plan contract"
+        raise DispatchError("plan_drift", f"plan anchor drift detected: {changed}; record an approved amendment")
+    _validate_dispatch_gate(task_dir, task, role)
     if anchor["status"] == "missing" and (
         task.get("hermes_phase") != "planning"
         or role not in {"planner", "researcher"}
@@ -240,10 +247,18 @@ def create_dispatch(
     _validate_handoff_file_boundary(task_dir, repo_root, allowed_files, handoff_writer)
     _validate_role_write_scope(task_dir, repo_root, role, allowed_files)
     _validate_work_package(task, role, work_package, allow_task_handoff=handoff_writer)
+    merged_refs, explicit_refs, automatic_refs = _merged_dispatch_refs(
+        task,
+        spec.get("refs"),
+        task_dir,
+        repo_root,
+        role,
+        profile,
+    )
     refs = _normalize_refs(
         task_dir,
         repo_root,
-        _merged_dispatch_refs(task, spec.get("refs"), repo_root, role, profile),
+        merged_refs,
         role,
     )
     if role == "coder" and not allowed_files:
@@ -258,7 +273,8 @@ def create_dispatch(
     requested_job_id = _normalize_optional_text(spec.get("job_id"))
     job_id = requested_job_id or _generated_job_id(
         task_dir.name,
-        revision,
+        task_plan_revision,
+        task_state_revision,
         role,
         profile,
         work_package,
@@ -304,8 +320,10 @@ def create_dispatch(
         "job_id": job_id,
         "task_id": str(task.get("id") or task_dir.name),
         "task_path": _repo_relative(task_dir, repo_root),
-        "task_revision": revision,
-        "hermes_revision": revision,
+        "plan_revision": task_plan_revision,
+        "state_revision": task_state_revision,
+        "task_revision": task_plan_revision,
+        "hermes_revision": task_state_revision,
         "plan_anchor_id": anchor["id"],
         "plan_anchor_hash": anchor["hash"],
         "closure_mode": mode,
@@ -316,6 +334,8 @@ def create_dispatch(
         "parent_job_id": parent_job_id,
         "handoff_writer": handoff_writer,
         "objective": objective,
+        "explicit_refs": explicit_refs,
+        "automatic_refs": automatic_refs,
         "allowed_refs": refs,
         "refs": refs,
         "allowed_files": allowed_files,
@@ -343,13 +363,23 @@ def create_dispatch(
     body = build_canonical_prompt(dispatch)
     dispatch["body"] = body
     dispatch["audit"] = _dispatch_audit(dispatch)
-    _write_task_runtime_json(task_dir, path, dispatch)
-    _append_worker_task_card(task_dir, dispatch)
-    _append_dispatch_audit(task_dir, dispatch, "dispatch_validated", "allowed", {
-        "body_chars": len(body),
-        "objective_chars": len(objective),
-        "ref_count": len(refs),
-    })
+    with task_state_lock(task_dir):
+        current = read_json(task_dir / "task.json")
+        if not isinstance(current, dict):
+            raise DispatchError("state_confirmation_failed", "cannot reload task state")
+        if path.exists():
+            raise DispatchError("duplicate_job", f"dispatch already exists for {job_id}")
+        validate_dispatch(task_dir, current, dispatch, repo_root)
+        _append_worker_task_card(task_dir, dispatch)
+        _append_dispatch_audit(task_dir, dispatch, "dispatch_validated", "allowed", {
+            **_dispatch_body_metrics(dispatch, body),
+            "ref_count": len(refs),
+            "explicit_ref_count": len(explicit_refs),
+            "automatic_ref_count": len(automatic_refs),
+        })
+        # The dispatch file is the readiness marker. Stable record IDs make a
+        # retry converge if either append succeeds before this final write.
+        _write_task_runtime_json(task_dir, path, dispatch)
     return dispatch, gate_warnings
 
 
@@ -464,21 +494,31 @@ def validate_dispatch(
         errors.append("job_id")
     if dispatch.get("task_id") != str(task.get("id") or task_dir.name):
         errors.append("task_id")
-    if before_execution and dispatch.get("hermes_revision") != _task_revision(task):
-        raise DispatchError(
-            "stale_dispatch",
-            "dispatch revision does not match current task state",
-            [
-                f"dispatch_revision={dispatch.get('hermes_revision')}",
-                f"current_revision={_task_revision(task)}",
-            ],
-        )
-    if dispatch.get("task_revision") != dispatch.get("hermes_revision"):
-        errors.append("task_revision")
+    dispatch_role = str(dispatch.get("role") or "")
     anchor = plan_anchor_status(task, task_dir)
-    if anchor["status"] in {"drifted", "invalid"}:
+    if anchor["status"] in {"drifted", "invalid"} and dispatch_role not in {"planner", "researcher"}:
         changed = ", ".join(anchor["differences"][:3]) or "plan contract"
         raise DispatchError("plan_drift", f"plan anchor drift detected: {changed}; record an approved amendment")
+    try:
+        _validate_dispatch_gate(task_dir, task, dispatch_role)
+    except DispatchError as exc:
+        errors.append(exc.code)
+    dispatch_plan_revision = _dispatch_plan_revision(dispatch)
+    if before_execution and dispatch_plan_revision != _plan_revision(task):
+        raise DispatchError(
+            "stale_dispatch",
+            "dispatch plan revision does not match the current approved plan",
+            [
+                f"dispatch_plan_revision={dispatch_plan_revision}",
+                f"current_plan_revision={_plan_revision(task)}",
+            ],
+        )
+    if dispatch.get("task_revision") != dispatch_plan_revision:
+        errors.append("task_revision")
+    if "plan_revision" in dispatch and dispatch.get("plan_revision") != dispatch_plan_revision:
+        errors.append("plan_revision")
+    if "state_revision" in dispatch and dispatch.get("state_revision") != _dispatch_state_revision(dispatch):
+        errors.append("state_revision")
     if before_execution and anchor["status"] == "missing" and (
         task.get("hermes_phase") != "planning"
         or dispatch.get("role") not in {"planner", "researcher"}
@@ -542,6 +582,12 @@ def validate_dispatch(
             _string_list(dispatch.get("allowed_files")),
             handoff_writer,
         )
+        _validate_role_write_scope(
+            task_dir,
+            repo_root,
+            str(dispatch.get("role") or ""),
+            _string_list(dispatch.get("allowed_files")),
+        )
         _validate_work_package(
             task,
             str(dispatch.get("role") or ""),
@@ -551,28 +597,47 @@ def validate_dispatch(
     except DispatchError as exc:
         errors.append(exc.code)
     try:
+        explicit_source = dispatch.get("explicit_refs", dispatch.get("refs"))
+        expected_merged_refs, expected_explicit_refs, expected_automatic_refs = _merged_dispatch_refs(
+            task,
+            explicit_source,
+            task_dir,
+            repo_root,
+            str(dispatch.get("role") or ""),
+            str(dispatch.get("profile") or ""),
+        )
         expected_refs = _normalize_refs(
             task_dir,
             repo_root,
-            _merged_dispatch_refs(
-                task,
-                dispatch.get("refs"),
-                repo_root,
-                str(dispatch.get("role") or ""),
-                str(dispatch.get("profile") or ""),
-            ),
+            expected_merged_refs,
             str(dispatch.get("role") or ""),
         )
         if expected_refs != dispatch.get("refs"):
             errors.append("refs")
+        if "explicit_refs" in dispatch and dispatch.get("explicit_refs") != expected_explicit_refs:
+            errors.append("explicit_refs")
+        if "automatic_refs" in dispatch and dispatch.get("automatic_refs") != expected_automatic_refs:
+            errors.append("automatic_refs")
     except DispatchError as exc:
         errors.append(exc.code)
-    try:
-        expected_body = build_canonical_prompt({**dispatch, "body": None, "audit": None})
-        if dispatch.get("body") != expected_body:
-            errors.append("body_not_canonical")
-    except DispatchError as exc:
-        errors.append(exc.code)
+    if _is_legacy_dispatch(dispatch):
+        body = dispatch.get("body")
+        if not isinstance(body, str) or not body.strip():
+            errors.append("body")
+        else:
+            try:
+                _check_sensitive_text(body, "dispatch body")
+                if ABSOLUTE_USER_PATH_RE.search(body):
+                    errors.append("absolute_user_path")
+            except DispatchError as exc:
+                errors.append(exc.code)
+    else:
+        try:
+            expected_body = build_canonical_prompt({**dispatch, "body": None, "audit": None})
+            if dispatch.get("body") != expected_body:
+                errors.append("body_not_canonical")
+        except DispatchError as exc:
+            errors.append(exc.code)
     if errors:
         raise DispatchError("invalid_dispatch", "dispatch validation failed", sorted(set(errors)))
     return []
@@ -639,8 +704,10 @@ def prepare_dispatch_for_agent(
     dispatch["started_at"] = now_utc()
     _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
     _append_dispatch_audit(task_dir, dispatch, "dispatch_started", "allowed", {
-        "body_chars": len(str(dispatch.get("body") or "")),
+        **_dispatch_body_metrics(dispatch, str(dispatch.get("body") or "")),
         "ref_count": len(dispatch.get("refs") or []),
+        "explicit_ref_count": len(dispatch.get("explicit_refs") or []),
+        "automatic_ref_count": len(dispatch.get("automatic_refs") or []),
     })
     return dispatch
 
@@ -655,7 +722,7 @@ def build_canonical_prompt(dispatch: dict[str, Any]) -> str:
     lines = [
         "Hermes Agent Context Firewall dispatch",
         f"job_id: {dispatch.get('job_id')}",
-        f"task: {dispatch.get('task_path')} @ revision {dispatch.get('hermes_revision')}",
+        f"task: {dispatch.get('task_path')} @ plan revision {_dispatch_plan_revision(dispatch)}",
         "plan_anchor: " + (
             f"{dispatch.get('plan_anchor_id')} @ {dispatch.get('plan_anchor_hash')}"
             if dispatch.get("plan_anchor_id") and dispatch.get("plan_anchor_hash")
@@ -679,6 +746,10 @@ def build_canonical_prompt(dispatch: dict[str, Any]) -> str:
     ]
     if dispatch.get("blind_review"):
         lines.append("Blind review: do not read coder/runner explanations or worker result prose; judge current artifacts and ledgers only.")
+    if dispatch.get("role") == "researcher":
+        lines.append(
+            "Researcher writes are limited to allowed_files under this task's research/ or hermes/research/ directories; do not modify code, runs, results, claims, approvals, or task state."
+        )
     if dispatch.get("handoff_writer"):
         lines.append(
             "Handoff writer: run closure.py handoff for this task. Do not edit task state or other files; report HANDOFF.md as the only changed file."
@@ -687,11 +758,12 @@ def build_canonical_prompt(dispatch: dict[str, Any]) -> str:
     _check_sensitive_text(body, "dispatch body")
     if ABSOLUTE_USER_PATH_RE.search(body):
         raise DispatchError("absolute_user_path", "dispatch body contains an absolute user path")
-    if len(body) > MAX_DISPATCH_BODY_CHARS:
+    metrics = _dispatch_body_metrics(dispatch, body)
+    if metrics["readable_body_chars"] > MAX_DISPATCH_BODY_CHARS:
         raise DispatchError(
             "dispatch_too_long",
-            f"dispatch body exceeds {MAX_DISPATCH_BODY_CHARS} characters",
-            [f"body_chars={len(body)}"],
+            f"dispatch objective exceeds {MAX_DISPATCH_BODY_CHARS} characters",
+            _dispatch_metric_details(metrics),
         )
     return body
 
@@ -705,61 +777,107 @@ def accept_result_text(
 ) -> dict[str, Any]:
     dispatch = load_dispatch(task_dir, job_id)
     _store_raw_trace(repo_root, task_dir, job_id, raw_text, "agent_result")
-    stored = load_sanitized_result(task_dir, job_id)
-    if stored is not None and _task_confirms_dispatch(task, dispatch):
-        dispatch["status"] = "confirmed" if stored.get("status") == "success" else "failed"
-        dispatch["confirmed_revision"] = _task_revision(task)
-        dispatch["confirmed_at"] = dispatch.get("confirmed_at") or now_utc()
-        _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
-        return stored
+    error: DispatchError | None = None
+    invalid_result = False
+    sanitized: dict[str, Any] | None = None
     try:
-        validate_dispatch(task_dir, task, dispatch, repo_root)
-        result = validate_result_envelope(task_dir, task, dispatch, raw_text, repo_root)
-    except DispatchError as exc:
-        if exc.code in {"stale_dispatch", "missing_dispatch"}:
-            _mark_dispatch_terminal(task_dir, dispatch, "stale", exc.code)
-            raise
-        _record_invalid_result(task_dir, task, dispatch, exc)
-        raise
+        with task_state_lock(task_dir):
+            current = read_json(task_dir / "task.json")
+            current_dispatch = read_json(dispatch_path(task_dir, job_id))
+            if not isinstance(current, dict) or not isinstance(current_dispatch, dict):
+                raise DispatchError("state_confirmation_failed", "cannot reload result state")
+            dispatch = current_dispatch
+            stored = load_sanitized_result(task_dir, job_id)
+            try:
+                result = validate_result_envelope(
+                    task_dir,
+                    current,
+                    dispatch,
+                    raw_text,
+                    repo_root,
+                )
+            except DispatchError as exc:
+                if stored is not None:
+                    raise DispatchError(
+                        "result_conflict",
+                        "a validated result is already stored for this job",
+                    ) from exc
+                invalid_result = True
+                raise
+            candidate = _sanitized_result(dispatch, result, raw_text)
+            if stored is not None and _result_identity(stored) != _result_identity(candidate):
+                raise DispatchError(
+                    "result_conflict",
+                    "a different validated result is already stored for this job",
+                )
+            sanitized = stored or candidate
 
-    with task_state_lock(task_dir):
-        current = read_json(task_dir / "task.json")
-        if not isinstance(current, dict):
-            raise DispatchError("state_confirmation_failed", "cannot reload task state")
-        validate_dispatch(task_dir, current, dispatch, repo_root)
-        sanitized = _sanitized_result(dispatch, result, raw_text)
-        dispatch["status"] = "result_returned"
-        dispatch["result_returned_at"] = now_utc()
-        _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
-        _write_task_runtime_json(task_dir, result_path(task_dir, job_id), sanitized)
+            already_confirmed = _task_confirms_dispatch(current, dispatch)
+            if not already_confirmed:
+                validate_dispatch(task_dir, current, dispatch, repo_root)
+                if stored is None:
+                    _write_task_runtime_json(task_dir, result_path(task_dir, job_id), sanitized)
+                _append_worker_result(task_dir, dispatch, sanitized)
+                updated_task = deepcopy(current)
+                _apply_result_state(updated_task, dispatch, sanitized)
+                save_task(task_dir, updated_task, lock_held=True)
+                current = updated_task
+            else:
+                if stored is None:
+                    _write_task_runtime_json(task_dir, result_path(task_dir, job_id), sanitized)
+                _append_worker_result(task_dir, dispatch, sanitized)
 
-        updated_task = deepcopy(current)
-        _apply_result_state(updated_task, dispatch, sanitized)
-        try:
-            save_task(task_dir, updated_task, lock_held=True)
             if dispatch.get("handoff_writer") and sanitized["status"] == "success":
-                dispatch["status"] = "confirmed"
-                dispatch["confirmed_revision"] = _task_revision(updated_task)
-                dispatch["confirmed_at"] = now_utc()
-                dispatch["result_sha256"] = sanitized["audit"]["result_sha256"]
-                _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
-                write_handoff(task_dir, updated_task, repo_root)
-            _append_worker_result(task_dir, dispatch, sanitized)
-        except (ClosureError, DispatchError, OSError) as exc:
-            raise DispatchError("state_confirmation_failed", "result was stored but state confirmation failed") from exc
-        task.clear()
-        task.update(updated_task)
+                write_handoff(
+                    task_dir,
+                    current,
+                    repo_root,
+                    additional_changed_files=_string_list(sanitized.get("changed_files")),
+                )
 
-        dispatch["status"] = "confirmed" if sanitized["status"] == "success" else "failed"
-        dispatch["confirmed_revision"] = _task_revision(task)
-        dispatch["confirmed_at"] = now_utc()
-        dispatch["result_sha256"] = sanitized["audit"]["result_sha256"]
-        try:
+            confirmed_revision = dispatch.get("confirmed_state_revision")
+            if not isinstance(confirmed_revision, int) or isinstance(confirmed_revision, bool):
+                confirmed_revision = _state_revision(current)
+            dispatch["status"] = "confirmed" if sanitized["status"] == "success" else "failed"
+            dispatch["confirmed_state_revision"] = confirmed_revision
+            dispatch["confirmed_revision"] = confirmed_revision
+            dispatch["confirmed_at"] = dispatch.get("confirmed_at") or now_utc()
+            dispatch["result_sha256"] = _result_identity(sanitized)
             _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
-        except DispatchError as exc:
-            raise DispatchError("state_confirmation_failed", "task state updated but dispatch confirmation failed") from exc
-    _append_dispatch_audit(task_dir, dispatch, "result_confirmed", "allowed", sanitized["audit"]["metrics"])
+            _append_dispatch_audit(
+                task_dir,
+                dispatch,
+                "result_confirmed",
+                "allowed",
+                {
+                    **sanitized["audit"]["metrics"],
+                    "result_sha256": _result_identity(sanitized),
+                },
+            )
+            task.clear()
+            task.update(current)
+    except DispatchError as exc:
+        error = exc
+    except (ClosureError, OSError) as exc:
+        raise DispatchError(
+            "state_confirmation_failed",
+            "result convergence failed and can be retried safely",
+        ) from exc
+
+    if error is not None:
+        if error.code in {"stale_dispatch", "missing_dispatch"}:
+            _mark_dispatch_terminal(task_dir, dispatch, "stale", error.code)
+        elif invalid_result:
+            _record_invalid_result(task_dir, task, dispatch, error)
+        raise error
+    if sanitized is None:
+        raise DispatchError("state_confirmation_failed", "result convergence produced no stored result")
     return sanitized
+
+
+def _result_identity(result: dict[str, Any]) -> str:
+    """Return the semantic result hash, excluding recovery-only audit metadata."""
+    return _stable_hash(result, {"audit"})
 
 
 def _task_confirms_dispatch(task: dict[str, Any], dispatch: dict[str, Any]) -> bool:
@@ -829,6 +947,10 @@ def validate_result_envelope(
         raise DispatchError("result_schema_mismatch", "result schema does not match the canonical envelope")
     if value.get("task_revision") != dispatch.get("task_revision", dispatch.get("hermes_revision")):
         raise DispatchError("result_revision_mismatch", "result task_revision does not match dispatch")
+    if "plan_revision" in value and value.get("plan_revision") != _dispatch_plan_revision(dispatch):
+        raise DispatchError("result_revision_mismatch", "result plan_revision does not match dispatch")
+    if "state_revision" in value and value.get("state_revision") != _dispatch_state_revision(dispatch):
+        raise DispatchError("result_revision_mismatch", "result state_revision does not match dispatch")
     if value.get("role") != dispatch.get("role") or value.get("profile") != dispatch.get("profile"):
         raise DispatchError("result_role_mismatch", "result role/profile does not match dispatch")
     result_parent_job_id = _normalize_optional_text(value.get("parent_job_id"))
@@ -893,6 +1015,8 @@ def validate_result_envelope(
         "schema": RESULT_SCHEMA,
         "schema_version": RESULT_SCHEMA,
         "job_id": value["job_id"],
+        "plan_revision": _dispatch_plan_revision(dispatch),
+        "state_revision": _dispatch_state_revision(dispatch),
         "task_revision": value["task_revision"],
         "role": value["role"],
         "profile": value["profile"],
@@ -930,6 +1054,8 @@ def sanitized_summary(task_dir: Path, job_id: str) -> dict[str, Any]:
             for field in (
                 "schema",
                 "job_id",
+                "plan_revision",
+                "state_revision",
                 "task_revision",
                 "role",
                 "profile",
@@ -953,7 +1079,9 @@ def sanitized_summary(task_dir: Path, job_id: str) -> dict[str, Any]:
     return {
         "schema": RESULT_SCHEMA,
         "job_id": job_id,
-        "task_revision": dispatch.get("task_revision", dispatch.get("hermes_revision")),
+        "plan_revision": _dispatch_plan_revision(dispatch),
+        "state_revision": _dispatch_state_revision(dispatch),
+        "task_revision": _dispatch_plan_revision(dispatch),
         "role": dispatch.get("role"),
         "profile": dispatch.get("profile"),
         "parent_job_id": dispatch.get("parent_job_id"),
@@ -985,6 +1113,8 @@ def list_dispatches(task_dir: Path) -> list[dict[str, Any]]:
             "profile": value.get("profile"),
             "work_package": value.get("work_package"),
             "parent_job_id": value.get("parent_job_id"),
+            "plan_revision": _dispatch_plan_revision(value),
+            "state_revision": _dispatch_state_revision(value),
             "hermes_revision": value.get("hermes_revision"),
             "status": value.get("status"),
             "invalid_result_attempts": value.get("invalid_result_attempts", 0),
@@ -1040,8 +1170,10 @@ def supersede_dispatch(
     task.clear()
     task.update(updated)
     if replacement is not None:
-        replacement["hermes_revision"] = _task_revision(task)
-        replacement["task_revision"] = _task_revision(task)
+        replacement["plan_revision"] = _plan_revision(task)
+        replacement["state_revision"] = _state_revision(task)
+        replacement["task_revision"] = _plan_revision(task)
+        replacement["hermes_revision"] = _state_revision(task)
         replacement["body"] = build_canonical_prompt(replacement)
         replacement["audit"] = _dispatch_audit(replacement)
         _write_task_runtime_json(
@@ -1087,6 +1219,8 @@ def result_json_schema() -> dict[str, Any]:
             "schema": {"type": "string", "const": RESULT_SCHEMA},
             "schema_version": {"type": "string", "const": RESULT_SCHEMA},
             "job_id": {"type": "string", "pattern": JOB_ID_RE.pattern},
+            "plan_revision": {"type": "integer", "minimum": 0},
+            "state_revision": {"type": "integer", "minimum": 0},
             "task_revision": {"type": "integer", "minimum": 0},
             "role": {"type": "string", "enum": ["planner", "researcher", "coder", "runner", "reviewer"]},
             "profile": {"type": "string"},
@@ -1118,7 +1252,6 @@ def result_json_schema() -> dict[str, Any]:
 
 def _dispatch_audit(dispatch: dict[str, Any]) -> dict[str, Any]:
     body = str(dispatch.get("body") or "")
-    objective = str(dispatch.get("objective") or "")
     return {
         "checks": {
             "schema": "pass",
@@ -1132,15 +1265,94 @@ def _dispatch_audit(dispatch: dict[str, Any]) -> dict[str, Any]:
             "length": "pass",
         },
         "metrics": {
-            "body_chars": len(body),
-            "objective_chars": len(objective),
+            **_dispatch_body_metrics(dispatch, body),
             "ref_count": len(dispatch.get("refs") or []),
+            "explicit_ref_count": len(dispatch.get("explicit_refs") or []),
+            "automatic_ref_count": len(dispatch.get("automatic_refs") or []),
             "allowed_file_patterns": len(dispatch.get("allowed_files") or []),
             "forbidden_file_patterns": len(dispatch.get("forbidden_files") or []),
             "has_parent_job": dispatch.get("parent_job_id") is not None,
         },
         "dispatch_sha256": _stable_hash(dispatch, {"audit"}),
     }
+
+
+def _dispatch_body_metrics(dispatch: dict[str, Any], body: str) -> dict[str, int]:
+    """Expose only safe lengths so structured context never consumes objective budget."""
+    objective_chars = len(str(dispatch.get("objective") or ""))
+    refs_chars = sum(len(item) for item in _string_list(dispatch.get("refs")))
+    allowed_files_chars = sum(len(item) for item in _string_list(dispatch.get("allowed_files")))
+    forbidden_files_chars = sum(len(item) for item in _string_list(dispatch.get("forbidden_files")))
+    structured_chars = refs_chars + allowed_files_chars + forbidden_files_chars
+    return {
+        "body_chars": len(body),
+        "readable_body_chars": objective_chars,
+        "objective_chars": objective_chars,
+        "refs_chars": refs_chars,
+        "allowed_files_chars": allowed_files_chars,
+        "forbidden_files_chars": forbidden_files_chars,
+        "fixed_protocol_chars": max(0, len(body) - objective_chars - structured_chars),
+    }
+
+
+def _dispatch_metric_details(metrics: dict[str, int]) -> list[str]:
+    return [f"{field}={metrics[field]}" for field in (
+        "readable_body_chars",
+        "objective_chars",
+        "refs_chars",
+        "allowed_files_chars",
+        "forbidden_files_chars",
+        "fixed_protocol_chars",
+        "body_chars",
+    )]
+
+
+def record_dispatch_rejection(
+    task_dir: Path,
+    task: dict[str, Any],
+    spec: dict[str, Any],
+    error: DispatchError,
+) -> None:
+    """Append a metadata-only rejection audit without persisting unsafe input."""
+    raw_job_id = spec.get("job_id")
+    job_id_text = raw_job_id.strip() if isinstance(raw_job_id, str) and raw_job_id.strip() else None
+    job_id_hash = (
+        hashlib.sha256(job_id_text.encode("utf-8")).hexdigest()[:16]
+        if job_id_text is not None
+        else None
+    )
+    metrics: dict[str, Any] = _dispatch_body_metrics(
+        {
+            "objective": spec.get("objective"),
+            "refs": spec.get("refs"),
+            "allowed_files": spec.get("allowed_files"),
+            "forbidden_files": spec.get("forbidden_files"),
+        },
+        "",
+    )
+    metrics.update({
+        "ref_count": len(_string_list(spec.get("refs"))),
+        "explicit_ref_count": len(_string_list(spec.get("refs"))),
+        "automatic_ref_count": 0,
+        "allowed_file_patterns": len(_string_list(spec.get("allowed_files"))),
+        "forbidden_file_patterns": len(_string_list(spec.get("forbidden_files"))),
+        "error_code": error.code if re.fullmatch(r"[a-z_]+", error.code) else "rejected",
+    })
+    source = f"dispatch_rejected:{job_id_hash or 'unknown'}:{now_utc()}"
+    _append_jsonl(task_dir / "hermes" / "dispatch_audit.jsonl", {
+        "type": "dispatch_audit",
+        "id": f"da-{hashlib.sha256(source.encode()).hexdigest()[:16]}",
+        "timestamp": now_utc(),
+        "job_id": None,
+        "job_id_hash": job_id_hash,
+        "plan_revision": _plan_revision(task),
+        "state_revision": _state_revision(task),
+        "task_revision": _plan_revision(task),
+        "hermes_revision": _state_revision(task),
+        "event": "dispatch_rejected",
+        "decision": "blocked",
+        "metrics": metrics,
+    })
 
 
 def _sanitized_result(
@@ -1150,8 +1362,11 @@ def _sanitized_result(
 ) -> dict[str, Any]:
     sanitized = dict(result)
     sanitized["schema"] = RESULT_SCHEMA
-    sanitized["task_revision"] = dispatch.get("task_revision", dispatch.get("hermes_revision"))
-    sanitized["dispatch_revision"] = dispatch.get("hermes_revision")
+    sanitized["plan_revision"] = _dispatch_plan_revision(dispatch)
+    sanitized["state_revision"] = _dispatch_state_revision(dispatch)
+    sanitized["task_revision"] = _dispatch_plan_revision(dispatch)
+    sanitized["dispatch_revision"] = _dispatch_plan_revision(dispatch)
+    sanitized["dispatch_state_revision"] = _dispatch_state_revision(dispatch)
     sanitized["role"] = dispatch.get("role")
     sanitized["profile"] = dispatch.get("profile")
     sanitized["parent_job_id"] = dispatch.get("parent_job_id")
@@ -1201,6 +1416,17 @@ def _record_invalid_result(
         current_dispatch = read_json(dispatch_path(task_dir, str(dispatch["job_id"])))
         if not isinstance(current_task, dict) or not isinstance(current_dispatch, dict):
             raise DispatchError("state_confirmation_failed", "cannot reload invalid-result state")
+        # An invalid envelope can finish validation just before a sibling process
+        # confirms a valid result. Never let that delayed rejection undo confirmed work.
+        if (
+            load_sanitized_result(task_dir, str(dispatch["job_id"])) is not None
+            or _task_confirms_dispatch(current_task, current_dispatch)
+        ):
+            _append_dispatch_audit(task_dir, current_dispatch, "result_rejected", "ignored", {
+                "error_code": error.code,
+                "reason": "result_already_confirmed",
+            })
+            return
         attempts = int(current_dispatch.get("invalid_result_attempts") or 0) + 1
         current_dispatch["invalid_result_attempts"] = attempts
         current_dispatch["last_result_error"] = error.code
@@ -1318,6 +1544,9 @@ def _append_worker_task_card(task_dir: Path, dispatch: dict[str, Any]) -> None:
         "objective": dispatch["objective"],
         "work_package": dispatch["work_package"],
         "parent_job_id": dispatch["parent_job_id"],
+        "plan_revision": _dispatch_plan_revision(dispatch),
+        "state_revision": _dispatch_state_revision(dispatch),
+        "task_revision": _dispatch_plan_revision(dispatch),
         "hermes_revision": dispatch["hermes_revision"],
         "worktree_id": dispatch["worktree_id"],
         "status": "queued",
@@ -1368,7 +1597,11 @@ def _append_worker_result(
         "risk_flags": result["risk_flags"],
         "handoff": result["next_action"],
         "work_package": dispatch["work_package"],
-        "dispatch_revision": dispatch["hermes_revision"],
+        "plan_revision": _dispatch_plan_revision(dispatch),
+        "state_revision": _dispatch_state_revision(dispatch),
+        "task_revision": _dispatch_plan_revision(dispatch),
+        "dispatch_revision": _dispatch_plan_revision(dispatch),
+        "dispatch_state_revision": _dispatch_state_revision(dispatch),
     }
     _append_jsonl(worker_path, record)
 
@@ -1380,12 +1613,21 @@ def _append_dispatch_audit(
     decision: str,
     metrics: dict[str, Any],
 ) -> None:
-    audit_source = f"{event}:{dispatch.get('job_id')}:{now_utc()}"
+    timestamp = now_utc()
+    stable_events = {"dispatch_validated", "result_confirmed"}
+    audit_source = (
+        f"{event}:{dispatch.get('job_id')}"
+        if event in stable_events
+        else f"{event}:{dispatch.get('job_id')}:{timestamp}"
+    )
     record = {
         "type": "dispatch_audit",
         "id": f"da-{hashlib.sha256(audit_source.encode()).hexdigest()[:16]}",
-        "timestamp": now_utc(),
+        "timestamp": timestamp,
         "job_id": dispatch.get("job_id"),
+        "plan_revision": _dispatch_plan_revision(dispatch),
+        "state_revision": _dispatch_state_revision(dispatch),
+        "task_revision": _dispatch_plan_revision(dispatch),
         "hermes_revision": dispatch.get("hermes_revision"),
         "event": event,
         "decision": decision,
@@ -1525,14 +1767,55 @@ def _validate_role_write_scope(
     invalid = [
         pattern
         for pattern in allowed_files
-        if not any(pattern == root or pattern.startswith(root + "/") for root in roots)
+        if not any(pattern.startswith(root + "/") for root in roots)
     ]
     if invalid:
+        detail = (
+            "researcher allowed_files may only target task research artifacts"
+            if role == "researcher"
+            else f"{role} allowed_files may only target its task-scoped record directory"
+        )
         raise DispatchError(
             "role_write_scope",
-            f"{role} allowed_files may only target its task-scoped record directory",
+            detail,
             invalid,
         )
+
+
+def _validate_dispatch_gate(
+    task_dir: Path,
+    task: dict[str, Any],
+    role: str,
+) -> None:
+    """Apply the same phase gate during creation, validation, and execution."""
+    gates = closure_gate_status(task_dir, task)
+    closed = (
+        task.get("closure_state") == "closed"
+        or task.get("hermes_phase") == "closed"
+        or task.get("status") == "completed"
+    )
+    if closed:
+        raise DispatchError(
+            "task_closed",
+            gates["formal_execution"]["unblock"],
+        )
+    if role in {"planner", "researcher"}:
+        gate_name = "literature_research" if role == "researcher" else None
+    elif role == "reviewer":
+        gate_name = "formal_review"
+    else:
+        gate_name = "formal_execution"
+    if gate_name is None or gates[gate_name]["status"] == "allowed":
+        return
+    if plan_anchor_status(task, task_dir)["status"] == "missing":
+        raise DispatchError(
+            "plan_not_validated",
+            "formal execution or review requires closure.py validate and a plan anchor",
+        )
+    raise DispatchError(
+        "dispatch_gate_blocked",
+        f"{gate_name} is blocked: {gates[gate_name]['unblock']}",
+    )
 
 
 def _validate_parent_job(
@@ -1626,7 +1909,15 @@ def _normalize_refs(
 ) -> list[str]:
     refs = _string_list(value)
     if len(refs) > MAX_REFS:
-        raise DispatchError("too_many_refs", f"dispatch supports at most {MAX_REFS} refs")
+        raise DispatchError(
+            "too_many_refs",
+            f"dispatch supports at most {MAX_REFS} refs",
+            [
+                f"explicit_refs={len(refs)} (normalized input)",
+                "automatic_refs=0 (normalization)",
+                f"max_refs={MAX_REFS}",
+            ],
+        )
     normalized: list[str] = []
     task_relative_root = _repo_relative(task_dir, repo_root)
     for raw in refs:
@@ -1661,27 +1952,49 @@ def _normalize_refs(
 def _merged_dispatch_refs(
     task: dict[str, Any],
     value: Any,
+    task_dir: Path,
     repo_root: Path,
     role: str,
     profile: str,
-) -> list[str]:
-    """Keep explicit task context first, then add fitting project context."""
-    merged: list[str] = []
-    for raw in [*_string_list(task.get("context_pins")), *_string_list(value)]:
-        if raw not in merged:
-            merged.append(raw)
-    if len(merged) >= MAX_REFS:
-        return merged
+) -> tuple[list[str], list[str], list[str]]:
+    """Keep explicit CLI refs first, then fill spare slots with task and project context."""
+    pins = _string_list(task.get("context_pins"))
+    requested = _string_list(value)
+    explicit: list[str] = []
+    normalized_seen: set[str] = set()
+    for raw in requested:
+        normalized = _normalize_refs(task_dir, repo_root, [raw], role)[0]
+        if normalized in normalized_seen:
+            continue
+        normalized_seen.add(normalized)
+        explicit.append(raw)
+    if len(explicit) > MAX_REFS:
+        raise DispatchError(
+            "too_many_refs",
+            f"dispatch supports at most {MAX_REFS} refs",
+            [
+                f"explicit_refs={len(explicit)} (dispatch.refs={len(requested)})",
+                f"automatic_refs=0 (remaining_slots=0; task.context_pins={len(pins)}, project_context=0)",
+                f"max_refs={MAX_REFS}",
+            ],
+        )
 
+    automatic: list[str] = []
+    automatic_candidates = list(pins)
     role_profiles = PROJECT_CONTEXT_BY_ROLE_PROFILE.get(role, {})
     for context_key in role_profiles.get(profile, ()):
         project_ref = PROJECT_CONTEXT_FILES[context_key]
-        if not (repo_root / project_ref).is_file() or project_ref in merged:
-            continue
-        merged.append(project_ref)
-        if len(merged) >= MAX_REFS:
+        if (repo_root / project_ref).is_file():
+            automatic_candidates.append(project_ref)
+    for candidate in automatic_candidates:
+        if len(explicit) + len(automatic) >= MAX_REFS:
             break
-    return merged
+        normalized = _normalize_refs(task_dir, repo_root, [candidate], role)[0]
+        if normalized in normalized_seen:
+            continue
+        normalized_seen.add(normalized)
+        automatic.append(candidate)
+    return [*explicit, *automatic], explicit, automatic
 
 
 def _normalize_patterns(value: Any, field: str) -> list[str]:
@@ -1802,12 +2115,17 @@ def _check_sensitive_text(text: str, field: str) -> None:
 def _validate_dispatch_payload(value: dict[str, Any]) -> None:
     list_limits = {
         "refs": MAX_REFS,
+        "explicit_refs": MAX_REFS,
+        "automatic_refs": MAX_REFS,
         "allowed_files": 60,
         "forbidden_files": 60,
         "risk_flags": 12,
     }
     per_field_chars = {
-        "objective": 1200,
+        # The canonical prompt performs the 2k readable-objective check and
+        # returns segmented metrics. Keep this structural guard higher so it
+        # does not hide that diagnostic behind a generic field-size error.
+        "objective": MAX_RAW_RESULT_CHARS,
         "human_gate": 300,
         "worktree_id": 120,
         "heartbeat_interval": 40,
@@ -1895,7 +2213,8 @@ def _validate_job_id(value: Any) -> None:
 
 def _generated_job_id(
     task_name: str,
-    revision: int,
+    plan_revision_value: int,
+    state_revision_value: int,
     role: str,
     profile: str,
     work_package: str | None,
@@ -1903,7 +2222,16 @@ def _generated_job_id(
     objective: str,
 ) -> str:
     payload = json.dumps(
-        [task_name, revision, role, profile, work_package, parent_job_id, objective],
+        [
+            task_name,
+            plan_revision_value,
+            state_revision_value,
+            role,
+            profile,
+            work_package,
+            parent_job_id,
+            objective,
+        ],
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -1911,11 +2239,39 @@ def _generated_job_id(
     return f"job-{role}-{digest}"
 
 
-def _task_revision(task: dict[str, Any]) -> int:
-    value = task.get("hermes_revision", 0)
+def _plan_revision(task: dict[str, Any]) -> int:
+    value = plan_revision(task)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise DispatchError("invalid_revision", "task plan_revision must be a non-negative integer")
+    return value
+
+
+def _state_revision(task: dict[str, Any]) -> int:
+    value = state_revision(task)
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise DispatchError("invalid_revision", "task hermes_revision must be a non-negative integer")
     return value
+
+
+def _dispatch_plan_revision(dispatch: dict[str, Any]) -> int:
+    for field in ("plan_revision", "task_revision", "hermes_revision"):
+        value = dispatch.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    raise DispatchError("invalid_revision", "dispatch plan_revision must be a non-negative integer")
+
+
+def _dispatch_state_revision(dispatch: dict[str, Any]) -> int:
+    for field in ("state_revision", "hermes_revision", "plan_revision", "task_revision"):
+        value = dispatch.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    raise DispatchError("invalid_revision", "dispatch hermes_revision must be a non-negative integer")
+
+
+def _is_legacy_dispatch(dispatch: dict[str, Any]) -> bool:
+    """Identify pre-split packets whose stored prompt cannot be regenerated byte-for-byte."""
+    return "plan_revision" not in dispatch or "state_revision" not in dispatch
 
 
 def _default_timeout() -> str:

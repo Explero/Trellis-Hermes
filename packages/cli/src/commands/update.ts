@@ -38,6 +38,7 @@ import {
   mergeTrellisCodexConfig,
 } from "../utils/codex-config.js";
 import { warnCodexVersion } from "../utils/codex-version.js";
+import { resolveSupportedPython } from "./init.js";
 
 // Import templates for comparison
 import {
@@ -1811,10 +1812,14 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   // Check if Trellis is initialized
   if (!fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW))) {
-    console.log(chalk.red("Error: Trellis not initialized in this directory."));
-    console.log(chalk.gray("Run 'research-trellis init' first."));
-    return;
+    throw new Error(
+      "Trellis is not initialized in this directory. Run 'research-trellis init' first.",
+    );
   }
+
+  // Update runs in a fresh CLI process, so init's in-memory Python choice is
+  // unavailable. Probe again before rendering hooks and command references.
+  resolveSupportedPython();
 
   console.log(chalk.cyan("\nTrellis Update"));
   console.log(chalk.cyan("══════════════\n"));
@@ -2039,6 +2044,15 @@ export async function update(options: UpdateOptions): Promise<void> {
 
     printMigrationSummary(classifiedMigrations);
 
+    if (classifiedMigrations.conflict.length > 0 && !options.dryRun) {
+      const paths = classifiedMigrations.conflict
+        .map((item) => (item.to ? `${item.from} -> ${item.to}` : item.from))
+        .join(", ");
+      throw new Error(
+        `Migration conflict: both paths contain user content (${paths}). Resolve the conflict before updating.`,
+      );
+    }
+
     // Hard-stop: pending rename/delete work from a breaking release requires --migrate.
     // Why: without --migrate, those entries are skipped and update()'s later path silently
     // bumps the version stamp, leaving old paths orphaned next to new templates. Force
@@ -2138,7 +2152,8 @@ export async function update(options: UpdateOptions): Promise<void> {
     options.migrate &&
     classifiedMigrations &&
     (classifiedMigrations.auto.length > 0 ||
-      classifiedMigrations.confirm.length > 0);
+      classifiedMigrations.confirm.length > 0 ||
+      classifiedMigrations.conflict.length > 0);
 
   if (!options.dryRun && getConfiguredPlatforms(cwd).has("claude-code")) {
     try {
@@ -2250,9 +2265,24 @@ export async function update(options: UpdateOptions): Promise<void> {
     return;
   }
 
-  // Batch-resolution flags are explicit consent for non-interactive runs.
-  // Prompting here breaks CI and `node ... update --force --migrate` smoke tests.
-  if (!options.force && !options.skipAll && !options.createNew) {
+  const hasInteractiveDecisions =
+    changes.changedFiles.length > 0 ||
+    Boolean(
+      options.migrate &&
+      classifiedMigrations &&
+      (classifiedMigrations.confirm.length > 0 ||
+        classifiedMigrations.conflict.length > 0),
+    );
+  const canAutoProceed = !process.stdin.isTTY && !hasInteractiveDecisions;
+
+  // Safe template-only updates can run with closed stdin. User conflicts and
+  // confirm-required migrations stay on the interactive decision path.
+  if (
+    !options.force &&
+    !options.skipAll &&
+    !options.createNew &&
+    !canAutoProceed
+  ) {
     const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
       {
         type: "confirm",
