@@ -49,7 +49,7 @@ python3 ./.trellis/scripts/closure.py close --task "$TASK"
 python3 ./.trellis/scripts/task.py archive "$TASK" --no-commit
 ```
 
-`task.json`（任务状态）是当前状态的唯一事实源。每次 Closure 语义写入都会原子替换文件并递增 `hermes_revision`（Hermes 修订号）。阶段和工作包状态只能通过命令变更；对话里说“已经完成”不会把任务改成 `completed`（已完成）。
+`task.json`（任务状态）是当前状态的唯一事实源。`plan_revision`（计划修订号）只在范围、完成条件、工作包或研究契约等计划内容实际变化时递增；`state_revision`（状态修订号）在 Closure 语义写入时递增。兼容字段 `task_revision`（任务修订号）对应计划修订，`hermes_revision`（Hermes 修订号）对应状态修订。阶段和工作包状态只能通过命令变更；对话里说“已经完成”不会把任务改成 `completed`（已完成）。
 
 ## 默认生命周期协调
 
@@ -81,7 +81,7 @@ python3 ./.trellis/scripts/task.py archive "$TASK" --no-commit
 
 ## 状态可见性与回放
 
-`status --json`（状态 JSON）会从最新未应用的 `plan_amended`（计划变更）事件显示待处理事项：变更字段、当前 `hermes_revision`（Hermes 修订号）、仍缺少的人工批准或决策记录，以及恢复条件。它不会把聊天中的“已同意”当作批准。
+`status --json`（状态 JSON）会从最新未应用的 `plan_amended`（计划变更）事件显示待处理事项：变更字段、当前 `plan_revision`（计划修订号）、仍缺少的人工批准或决策记录，以及恢复条件。它不会把聊天中的“已同意”当作批准。
 
 ```bash
 python3 ./.trellis/scripts/closure.py status --task "$TASK" --json
@@ -110,7 +110,7 @@ python3 ./.trellis/scripts/hermes/dispatch.py create --task "$TASK" \
 python3 ./.trellis/scripts/hermes/dispatch.py list --task "$TASK"
 ```
 
-执行前会比较当前修订号，状态变化后的旧派发返回 `stale_dispatch`（过期派发）。结果必须包含 `uncertainties`（不确定项），结论最多 1200 字符；长日志、完整差异、搜索过程、敏感信息和绝对用户路径不会进入主上下文。两次非法返回只阻塞该 job（工作编号）和当前工作包，不会把科研任务标成完成。
+执行前会比较当前计划修订号，只有计划或计划锚点变化才返回 `stale_dispatch`（过期派发）；兄弟派发完成产生的状态变化不会使其过期。同一结果可安全重试，不同结果不能覆盖已登记结果。结果必须包含 `uncertainties`（不确定项），结论最多 1200 字符；长日志、完整差异、搜索过程、敏感信息和绝对用户路径不会进入主上下文。两次非法返回只阻塞该 job（工作编号）和当前工作包，不会把科研任务标成完成。
 
 ## 角色与阶段
 
@@ -198,7 +198,7 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 
 `HANDOFF.md` 只在代理切换、压缩或清理上下文前、任务阻塞、显式调用和关闭时需要。它记录当前目标、阶段、工作包、已完成结果、改动文件、证据、失败尝试、阻塞和下一动作，但不会修改任务、证据或主张状态。
 
-有活动 closure 任务时，主代理的每次用户请求都会收到一条紧凑续接提示：当前阶段、当前工作包、下一动作和 `task.json`（任务状态）路径。新生成的交接会记录任务修订号；只有修订号仍匹配时，恢复提示才会给出 `HANDOFF.md`（交接摘要）路径。旧格式或过期交接只显示警告，任务状态仍以 `task.json` 为准。交接文件全文不会自动注入，也不会默认传给子代理；`task.py finish`（结束会话）只清除会话指针，不会隐式生成交接。
+有活动 closure 任务时，主代理的每次用户请求都会收到一条紧凑续接提示：当前阶段、当前工作包、下一动作和 `task.json`（任务状态）路径。新生成的交接同时记录计划修订号和状态修订号；恢复提示按状态修订号判断交接是否仍新鲜。旧格式或过期交接只显示警告，任务状态仍以 `task.json` 为准。交接文件全文不会自动注入，也不会默认传给子代理；`task.py finish`（结束会话）只清除会话指针，不会隐式生成交接。
 
 上下文采用渐进披露：首次进入任务或任务修订变化时，才注入不超过约 1000 字符的 `Task Capsule`（任务胶囊）；后续请求只保留短续接提示。项目背景、研究方案、约束、任务详情和历史记录只提供文件路径，由主代理按当前请求读取直接相关的一个文件，不默认预读全部内容。
 
@@ -210,7 +210,7 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 - `package-done` 提示缺少证据：先运行实际验证，再通过 `--evidence` 登记已有仓库文件或 `evidence_ledger.jsonl`（证据账本）中的证据编号；任意文字不会被接受为证据。
 - `close` 提示工作包未处置：完成、defer 或 waive 对应工作包；不要直接改 JSON 状态。
 - `close` 提示派发未确认：先校验或处置对应结果；满足关闭条件后仍要显式运行 `audit`（审计）和 `close`（关闭）。
-- `stale_dispatch`（过期派发）：当前状态已变化，按新修订号重新创建派发，不要复用旧结果。
+- `stale_dispatch`（过期派发）：当前计划或计划锚点已变化，按新计划修订号重新创建派发；普通状态更新不会触发此错误。
 - `repair` 达到上限：查看 `HANDOFF.md` 和阻塞原因，由人工决定停止任务，或批准提高 `max_repair_count` 后重新校验。
 - `archive` 被拒绝：先运行 `closure.py audit` 和 `closure.py close`。旧任务没有 closure 字段时仍走原版兼容归档。
 
@@ -229,7 +229,7 @@ python3 ./.trellis/scripts/closure.py amend --task "$TASK" \
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.2`（测试版）。
+- 版本：`0.7.1-beta.3`（测试版）。
 - 命令：closure CLI 集成测试、共享 hook 测试、核心 task schema 测试和场景 smoke test（冒烟测试）。
 - 结果：适度拆解、修订号、派发过期、结果净化、模式心跳、有限 repair、关闭和归档兼容均有自动化覆盖。
 - 未验证项：自动候选工作包的科研语义仍需任务负责人审阅；人工审批身份真实性由外部流程保证。

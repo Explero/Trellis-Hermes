@@ -98,7 +98,7 @@ node packages/cli/scripts/release-preflight.js verify-packed-cli
 新包发布后，可固定安装本次测试版：
 
 ```bash
-npm install -g research-trellis@0.7.1-beta.2
+npm install -g research-trellis@0.7.1-beta.3
 research-trellis --version
 ```
 
@@ -108,7 +108,7 @@ research-trellis --version
 
 ```bash
 npm uninstall -g trellis-hermes
-npm install -g research-trellis@0.7.1-beta.2
+npm install -g research-trellis@0.7.1-beta.3
 research-trellis --version
 ```
 
@@ -204,7 +204,7 @@ node /path/to/research-trellis/packages/cli/bin/trellis.js update
 
 ### 7. Agent Context Firewall
 
-每次正式角色派发先生成绑定 `hermes_revision`（Hermes 修订号）的结构化文件，正文最多 2000 字符、引用最多 3 个。`Claude Code`（Claude 代码工具）钩子只接收 `job_id`（工作编号）并替换长提示；`Codex`（代码代理平台）使用同一份紧凑派发和结果契约，在当前项目工作区协作。
+每次正式角色派发先生成绑定 `plan_revision`（计划修订号）的结构化文件，并记录创建时的 `state_revision`（状态修订号）。只有计划实际变化才会让旧派发过期，并行结果登记不会互相失效。目标正文最多 2000 字符、引用最多 3 个。`Claude Code`（Claude 代码工具）钩子只接收 `job_id`（工作编号）并替换长提示；`Codex`（代码代理平台）使用同一份紧凑派发和结果契约，在当前项目工作区协作。
 
 返回必须包含 `uncertainties`（不确定项），长日志、完整差异和搜索过程不会进入主上下文。原始跟踪保存在 `.trellis/.runtime/`（本地运行目录），成功或失败都会机械更新下一动作，但不会仅凭聊天关闭任务。
 

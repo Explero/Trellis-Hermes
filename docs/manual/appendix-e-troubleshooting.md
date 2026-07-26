@@ -17,6 +17,7 @@
 | 现象 | 处理 |
 | --- | --- |
 | 初始化提示 Python 不可用 | 确认 `python3 --version`（Python 版本）至少为 3.9，必要时设置 `TRELLIS_PYTHON_CMD`（Python 命令覆盖） |
+| Codex 提示默认等待时间小于最小等待时间 | 升级到 `0.7.1-beta.3`（测试版）或更高版本，并运行 `research-trellis update`（更新项目模板） |
 | 不允许在主目录初始化 | 进入真实项目根目录，不要绕过保护 |
 | 任务启动提示缺少会话身份 | 在人工智能会话运行，或设置唯一 `TRELLIS_CONTEXT_ID`（会话标识） |
 | 任务启动提示 closure 未准备 | 先填写 intent 和完成定义，再运行 `closure.py plan` 与 `closure.py validate` |
@@ -33,7 +34,7 @@
 | `evidence-curator` 不能派发 | 使用 `evidence.py collect/validate/summary`（证据整理、校验和摘要），质量判断交给 `reviewer:evidence`（证据复核模式） |
 | 子代理上下文仍很长 | 检查是否走正式 Hermes 角色入口；派发只应包含公共摘要、角色/模式摘要、任务胶囊和最多 3 个引用 |
 | 派发提示 `missing_dispatch`（缺少派发） | 先运行 `dispatch.py create`（创建派发），Claude Agent 只传 `job_id`（工作编号） |
-| 派发提示 `stale_dispatch`（过期派发） | 当前 `hermes_revision`（Hermes 修订号）已变化，重新创建派发 |
+| 派发提示 `stale_dispatch`（过期派发） | 当前 `plan_revision`（计划修订号）或计划锚点已变化，确认计划后重新创建派发；兄弟派发完成不会触发 |
 | 返回提示 `invalid_json`（非法 JSON）或 `long_log`（长日志） | 只返回结果信封 JSON；日志、差异和搜索过程保留在文件或本地原始跟踪中 |
 | 两次返回无效后 job 被阻塞 | 修正返回契约并创建替代派发；不要把整个科研任务改成完成 |
 | 子代理派发没有收到最小上下文 | 检查 Claude/Codex 钩子是否启用，或显式读取当前派发文件；关闭仍以任务记录、证据和审计为准 |
@@ -65,7 +66,7 @@ python3 ./.trellis/scripts/hermes/dispatch.py status --task "$TASK"
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.2`（测试版）。
+- 版本：`0.7.1-beta.3`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`rg -n -m 1 "quality gate|missing evidence|approval" packages/cli/src/templates/trellis/scripts/hermes packages/cli/test/templates/hermes-runtime.test.ts`（失败关闭分支核对）。
 - 结果：质量门禁、缺失证据和审批失败分支都有实现或测试依据。
