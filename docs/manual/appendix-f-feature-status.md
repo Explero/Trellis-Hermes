@@ -6,7 +6,7 @@
 
 ## 适用范围
 
-适用于 `0.7.1-beta.2`（测试版），后续版本应重新核对。
+适用于 `0.7.1-beta.3`（测试版），后续版本应重新核对。
 
 ## 前置条件
 
@@ -25,7 +25,7 @@
 | 五角色与 Profile | 已实现、实验性 | 正式平台代理模板当前只提供 Claude Code 和 Codex；旧任务卡可兼容读取 |
 | Agent Context Firewall | 已实现、实验性 | Claude 支持派发替换与结果净化；Codex 支持写入、命令和结束门禁，子代理输入仍依赖协议 |
 | 结构化 Result Envelope | 已实现 | 拒绝日志、完整差异、搜索过程和敏感信息；原始跟踪只保存在忽略发布的本地运行目录 |
-| `hermes_revision`（Hermes 修订号） | 已实现 | Closure 语义写入原子递增；执行前拒绝过期派发 |
+| 计划/状态双修订号 | 已实现 | 计划变化使旧派发过期；普通进度更新不影响并行兄弟派发；保留旧字段兼容 |
 | 确定性证据整理 | 已实现 | 校验和汇总引用，不判断证据质量或批准主张 |
 | Closure Audit 与有限 Repair | 已实现 | 只处理缺口和状态，不自动运行实验或批准主张 |
 | 科研记录与结构校验 | 已实现、实验性 | 追加式约定，不防篡改 |
@@ -70,7 +70,7 @@
 ## 验证记录
 
 - 日期：2026-07-15。
-- 版本：`0.7.1-beta.2`（测试版）。
+- 版本：`0.7.1-beta.3`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`node packages/cli/scripts/release-preflight.js check-licenses`（许可证元数据与权利说明一致性检查）；`rg -n -m 1 "COPYRIGHT|LICENSE|files" packages/cli/package.json packages/core/package.json packages/cli/scripts/release-preflight.js`（打包权利文件核对）。
 - 结果：项目和两个包的 `SPDX`（许可证标识）均为 `AGPL-3.0-or-later`（AGPL 第 3 版或任何后续版本）；两个包均声明 `LICENSE`（许可证）和 `COPYRIGHT`（版权声明），发布预检也将其列为必需文件。

@@ -81,7 +81,9 @@ profile: evidence
 
 ### 派发与结果防火墙
 
-1. 每次派发先创建 dispatch（派发）。命令会绑定当前 `hermes_revision`（Hermes 修订号），并同时写入兼容的 `task_card`（任务卡）。`coder`（编码代理）和 `runner`（运行代理）必须绑定当前工作包。测试、构建或代码验证 runner 必须用 `parent_job_id`（父工作编号）绑定被检查的 coder；独立实验 runner 可以不绑定。`reviewer:quality/evidence/claim/statistics`（质量、证据、主张或统计复核）也必须绑定被审查的具体工作；`reviewer:closure/safety`（关闭或独立安全复核）可以保持任务级。
+1. 每次派发先创建 dispatch（派发）。命令会绑定 `plan_revision`（计划修订号）和创建时的 `state_revision`（状态修订号），并同时写入兼容的 `task_card`（任务卡）。只有计划实际变化才会让旧派发过期；兄弟派发登记结果只增加状态修订号，不会互相失效。`coder`（编码代理）和 `runner`（运行代理）必须绑定当前工作包。测试、构建或代码验证 runner 必须用 `parent_job_id`（父工作编号）绑定被检查的 coder；独立实验 runner 可以不绑定。`reviewer:quality/evidence/claim/statistics`（质量、证据、主张或统计复核）也必须绑定被审查的具体工作；`reviewer:closure/safety`（关闭或独立安全复核）可以保持任务级。
+
+任务关闭后拒绝全部派发。任务阻塞或计划漂移时，正式编码、运行和审查会停止，但仍允许范围受限的 `planner`（规划诊断）和 `researcher`（资料研究）派发，用于找出恢复条件；它们不能借此修改任务状态或继续正式实施。
 
 ```bash
 JOB="job-$(date -u +%Y%m%d-%H%M%S)-coder"
@@ -179,7 +181,7 @@ python3 ./.trellis/scripts/hermes/evidence.py summary --task "$TASK"
 ## 验证记录
 
 - 日期：2026-07-16。
-- 版本：`0.7.1-beta.2`（测试版）。
+- 版本：`0.7.1-beta.3`（测试版）。
 - 更名前基准提交：`9f7dc8497b4782878d6fa7ac3b63eba5bde507df`。
 - 命令：`rg -n -m 1 "PreToolUse|Stop" packages/cli/src/templates/{claude,codex,shared-hooks} packages/cli/test`（钩子与门禁核对）。
 - 结果：五个正式角色、模式校验、旧角色迁移、两平台模板、最小上下文、证据工具和模式感知门禁均有自动化覆盖。
