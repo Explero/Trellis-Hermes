@@ -2559,6 +2559,39 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
     expect(parseDecision(result).permissionDecision).not.toBe("deny");
   });
 
+  it("allows researcher notes only inside whitelisted task research artifacts", () => {
+    writeHermesWorkerRecords([
+      taskCard("job-research", "researcher", {
+        allowed_files: [`.trellis/tasks/${taskName}/research/**`],
+      }),
+      heartbeat("job-research"),
+    ]);
+
+    const allowed = runHermesRuntimeGuard(repoRoot, {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      agent_role: "researcher",
+      tool_name: "Write",
+      tool_input: {
+        file_path: `.trellis/tasks/${taskName}/research/source-notes.md`,
+      },
+      session_id: "test-session",
+    });
+    expect(parseDecision(allowed).permissionDecision).not.toBe("deny");
+
+    const denied = runHermesRuntimeGuard(repoRoot, {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      agent_role: "researcher",
+      tool_name: "Write",
+      tool_input: { file_path: "src/app.ts" },
+      session_id: "test-session",
+    });
+    const decision = parseDecision(denied);
+    expect(decision.permissionDecision).toBe("deny");
+    expect(decision.permissionDecisionReason).toContain("researcher writes are limited");
+  });
+
   it("denies main-agent writes without an active task while keeping read-only git allowed", () => {
     writeIdleSession();
 

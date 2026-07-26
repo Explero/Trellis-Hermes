@@ -298,6 +298,11 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(before.research_route).toBe("exploration");
     expect(before.research_change_fields).toEqual(["model_architecture"]);
     expect(before.grill_completed).toBe(false);
+    const gates = JSON.parse(run(root, "status", "--json").stdout);
+    expect(gates.gates.literature_research.status).toBe("allowed");
+    expect(gates.gates.formal_execution.status).toBe("blocked");
+    expect(gates.gates.formal_review.status).toBe("blocked");
+    expect(gates.gates.formal_execution.unblock).toContain("exploration grill");
     const blocked = run(root, "validate");
     expect(blocked.status).toBe(1);
     expect(blocked.stderr).toContain("completed grill");
@@ -534,6 +539,9 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
       "utf-8",
     );
     expect(events).toContain('"event_type":"plan_drift_detected"');
+    const gates = JSON.parse(run(root, "status", "--json").stdout).gates;
+    expect(gates.literature_research.status).toBe("allowed");
+    expect(gates.formal_execution.status).toBe("blocked");
   });
 
   it("blocks direct changes to validated plan documents", () => {
@@ -898,6 +906,29 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(result.stdout).toContain("Done when:");
   });
 
+  it("keeps next action, blockers, and refs when every capsule field is long", () => {
+    expect(plan(root, ["Artifact exists"]).status).toBe(0);
+    const planned = readTask(taskDir) as TestTask & Record<string, unknown>;
+    planned.intent = `Intent ${"i".repeat(500)}`;
+    planned.in_scope = [`Scope ${"s".repeat(500)}`];
+    planned.out_of_scope = [`Excluded ${"o".repeat(500)}`];
+    writeTask(taskDir, planned);
+    expect(run(root, "validate").status).toBe(0);
+    expect(run(root, "package-start").status).toBe(0);
+    const task = readTask(taskDir) as TestTask & Record<string, unknown>;
+    task.next_action = `NEXT_MARKER ${"n".repeat(500)}`;
+    task.blockers = [`BLOCKER_MARKER ${"b".repeat(500)}`];
+    task.context_pins = ["capsule-ref.md"];
+    fs.writeFileSync(path.join(taskDir, "capsule-ref.md"), "reference\n", "utf-8");
+    writeTask(taskDir, task);
+    const result = run(root, "capsule");
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().length).toBeLessThanOrEqual(1000);
+    expect(result.stdout).toContain("Next:");
+    expect(result.stdout).toContain("BLOCKER_MARKER");
+    expect(result.stdout).toContain("capsule-ref.md");
+  });
+
   it("does not complete a package without validation evidence", () => {
     expect(plan(root, ["Artifact exists"]).status).toBe(0);
     expect(run(root, "validate").status).toBe(0);
@@ -1075,7 +1106,13 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(run(root, "handoff").status).toBe(0);
     const handoff = fs.readFileSync(path.join(taskDir, "HANDOFF.md"), "utf-8");
     expect(handoff).toContain("# Task Handoff");
-    expect(handoff).toContain(`## Task Revision\n${readTask(taskDir).hermes_revision}`);
+    const current = readTask(taskDir) as TestTask & {
+      plan_revision?: number;
+      state_revision?: number;
+    };
+    expect(handoff).toContain(`## Plan Revision\n${current.plan_revision ?? current.hermes_revision}`);
+    expect(handoff).toContain(`## State Revision\n${current.state_revision ?? current.hermes_revision}`);
+    expect(handoff).toContain(`## Task Revision\n${current.state_revision ?? current.hermes_revision}`);
     expect(handoff).not.toContain("- src/owned.ts");
     expect(handoff).not.toContain("src/forged.ts");
     expect(handoff).not.toContain("unrelated.txt");
@@ -1095,6 +1132,22 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     const status = run(root, "status", "--json");
     expect(status.status).toBe(0);
     expect(JSON.parse(status.stdout).next_action).toContain("Run closure.py validate.");
+    const gates = JSON.parse(status.stdout).gates;
+    expect(gates.literature_research.status).toBe("allowed");
+    expect(gates.formal_execution.status).toBe("blocked");
+    expect(gates.formal_execution.unblock).toContain("closure.py validate");
+
+    const blockedTask = readTask(taskDir);
+    writeTask(taskDir, {
+      ...blockedTask,
+      hermes_phase: "blocked",
+      blockers: ["WP1: source unavailable"],
+    });
+    const blockedGates = JSON.parse(run(root, "status", "--json").stdout).gates;
+    expect(blockedGates.formal_execution.status).toBe("blocked");
+    expect(blockedGates.formal_review.status).toBe("blocked");
+    expect(blockedGates.formal_execution.unblock).toContain("recorded blocker");
+    expect(blockedGates.formal_review.unblock).toContain("recorded blocker");
   });
 
   it("prints a compact actionable audit gap", () => {
@@ -1247,7 +1300,7 @@ describe.skipIf(!hasPython())("Lean Research Closure CLI", () => {
     expect(pending).toEqual([
       expect.objectContaining({
         field: "dataset",
-        task_revision: readTask(taskDir).hermes_revision,
+        task_revision: readTask(taskDir).plan_revision,
         requires_decision_record: true,
         requires_human_approval: true,
       }),
