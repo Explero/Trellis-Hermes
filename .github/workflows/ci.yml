@@ -51,17 +51,34 @@ jobs:
 
   package-smoke:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        node-version: [18, 20, 22, 24]
-    name: Package smoke (Node.js ${{ matrix.node-version }})
+        include:
+          - os: ubuntu-latest
+            node-version: 18
+          - os: ubuntu-latest
+            node-version: 20
+          - os: ubuntu-latest
+            node-version: 22
+          - os: ubuntu-latest
+            node-version: 24
+          - os: macos-latest
+            node-version: 24
+          - os: windows-latest
+            node-version: 24
+    name: Package/project smoke (${{ matrix.os }}, Node.js ${{ matrix.node-version }})
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node-version }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
 
       - name: Download package artifacts
         uses: actions/download-artifact@v8
@@ -74,14 +91,13 @@ jobs:
         run: |
           smoke_dir="${RUNNER_TEMP}/package-smoke"
           mkdir "${smoke_dir}"
-          mapfile -t tarballs < <(find "${RUNNER_TEMP}/package-artifacts" -type f -name '*.tgz' -print)
-          if [ "${#tarballs[@]}" -ne 2 ]; then
-            echo "Expected exactly two package tarballs, found ${#tarballs[@]}" >&2
-            exit 1
-          fi
+          core_tarball="$(find "${RUNNER_TEMP}/package-artifacts" -type f -name 'research-trellis-core-*.tgz' -print -quit)"
+          cli_tarball="$(find "${RUNNER_TEMP}/package-artifacts" -type f -name 'research-trellis-*.tgz' ! -name 'research-trellis-core-*.tgz' -print -quit)"
+          test -n "${core_tarball}"
+          test -n "${cli_tarball}"
 
           cd "${smoke_dir}"
-          npm install --ignore-scripts "${tarballs[@]}"
+          npm install --ignore-scripts "${core_tarball}" "${cli_tarball}"
 
           expected_version="$(node -p "require('./node_modules/research-trellis/package.json').version")"
           core_version="$(node -p "require('./node_modules/research-trellis-core/package.json').version")"
@@ -140,3 +156,96 @@ jobs:
           ];
           await Promise.all(specifiers.map((specifier) => import(specifier)));
           NODE
+
+          project_dir="${RUNNER_TEMP}/research-trellis-project-${{ matrix.node-version }}"
+          mkdir "${project_dir}"
+          cd "${project_dir}"
+          "${smoke_dir}/node_modules/.bin/research-trellis" init -y -u ci --codex --no-monorepo
+
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+
+          const configPath = ".codex/config.toml";
+          let config = fs.readFileSync(configPath, "utf8");
+          const minimum = Number(config.match(/min_wait_timeout_ms\s*=\s*(\d+)/)?.[1]);
+          const defaultWait = Number(config.match(/default_wait_timeout_ms\s*=\s*(\d+)/)?.[1]);
+          if (!(minimum > 0 && defaultWait >= minimum)) {
+            throw new Error(`Invalid Codex wait defaults: min=${minimum}, default=${defaultWait}`);
+          }
+          if (config.includes("[hermes.context_firewall]")) {
+            throw new Error("Generated Codex config contains an unsupported Hermes table");
+          }
+
+          for (const marker of [
+            "# TRELLIS:CODEX_CONFIG:START\n",
+            "\n# TRELLIS:CODEX_CONFIG:END",
+            "# TRELLIS:CODEX_MODEL_DEFAULTS:START\n",
+            "\n# TRELLIS:CODEX_MODEL_DEFAULTS:END",
+            "# TRELLIS:CODEX_TABLES:START\n",
+            "\n# TRELLIS:CODEX_TABLES:END",
+          ]) {
+            config = config.replace(marker, "");
+          }
+          config = config
+            .replace("model = \"gpt-5.6-sol\"", "model = \"gpt-5.6-custom\"")
+            .replace(
+              "model_reasoning_effort = \"high\"",
+              "model_reasoning_effort = \"medium\"",
+            )
+            .replace("min_wait_timeout_ms = 120000", "min_wait_timeout_ms = 480000")
+            .replace("default_wait_timeout_ms = 120000\n", "");
+          config += '\n[hermes.context_firewall]\nnative_authority = "protocol"\n';
+          fs.writeFileSync(configPath, config);
+          fs.writeFileSync(".trellis/.version", "0.7.1-beta.0");
+          NODE
+
+          "${smoke_dir}/node_modules/.bin/research-trellis" update < /dev/null
+
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          import { spawnSync } from "node:child_process";
+
+          const config = fs.readFileSync(".codex/config.toml", "utf8");
+          if (
+            !config.includes('model = "gpt-5.6-custom"') ||
+            !config.includes('model_reasoning_effort = "medium"')
+          ) {
+            throw new Error("Legacy custom Codex model settings were not preserved");
+          }
+          if (!config.includes("min_wait_timeout_ms = 480000")) {
+            throw new Error("Legacy minimum wait was not preserved");
+          }
+          if (!config.includes("default_wait_timeout_ms = 480000")) {
+            throw new Error("Legacy default wait was not repaired");
+          }
+          if (config.includes("[hermes.context_firewall]")) {
+            throw new Error("Legacy unsupported Hermes table was not removed");
+          }
+
+          const hooks = JSON.parse(fs.readFileSync(".codex/hooks.json", "utf8"));
+          const commands = [];
+          const visit = (value) => {
+            if (Array.isArray(value)) return value.forEach(visit);
+            if (!value || typeof value !== "object") return;
+            if (typeof value.command === "string") commands.push(value.command);
+            Object.values(value).forEach(visit);
+          };
+          visit(hooks);
+          const command = commands.find((item) =>
+            item.includes("inject-workflow-state.py"),
+          );
+          if (!command) throw new Error("Codex workflow hook command is missing");
+          const [executable, ...args] = command.split(" ");
+          const hook = spawnSync(executable, args, {
+            cwd: process.cwd(),
+            input: "{}\n",
+            encoding: "utf8",
+          });
+          if (hook.status !== 0) {
+            throw new Error(`Codex workflow hook failed: ${hook.stderr}`);
+          }
+          NODE
+
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ] && [ "${{ matrix.node-version }}" = "24" ]; then
+            npx --yes @openai/codex@0.145.0 --version >/dev/null
+          fi
