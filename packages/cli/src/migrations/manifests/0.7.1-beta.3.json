@@ -1,0 +1,9 @@
+{
+  "version": "0.7.1-beta.3",
+  "description": "修复 Codex 多代理等待配置、历史项目升级和跨平台 Python 命令探测。",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Codex 配置生命周期：**\n- fix(codex): 默认等待时间不再小于最小等待时间，避免 Codex 启动时拒绝项目配置。\n- fix(update): 更新历史无标记配置时补齐合法等待时间，并移除 Codex 不识别的旧 Hermes 自定义表。\n- fix(python): 更新时重新探测当前机器可用的 Python 命令，避免生成不可执行的 hooks。\n- test(package): 使用真实打包产物验证初始化、历史升级和跨平台配置生成。\n\n**兼容性：**\n- 用户模型、并发数和有效等待时间继续保留。\n- Hermes Context Firewall 的事实配置继续位于 .trellis/hermes/config.yaml，不再写入 Codex 配置命名空间。",
+  "migrations": [],
+  "notes": "运行 research-trellis update 即可修复旧项目配置；无需手工修改任务、spec 或科研记录。"
+}

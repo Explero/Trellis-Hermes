@@ -24,6 +24,7 @@ from common.dispatch import (
     load_dispatch,
     load_sanitized_result,
     prepare_dispatch_for_agent,
+    record_dispatch_rejection,
     result_json_schema,
     sanitized_summary,
     supersede_dispatch,
@@ -156,7 +157,14 @@ def main(argv: list[str] | None = None) -> int:
                 "platform": args.platform,
                 "blind_review": not args.not_blind,
             }
-            dispatch, warnings = create_dispatch(task_dir, task, spec, root)
+            try:
+                dispatch, warnings = create_dispatch(task_dir, task, spec, root)
+            except DispatchError as exc:
+                try:
+                    record_dispatch_rejection(task_dir, task, spec, exc)
+                except (DispatchError, OSError):
+                    pass
+                raise
             for warning in warnings:
                 print(f"warning: {warning}", file=sys.stderr)
             _print({"job_id": dispatch["job_id"], "status": dispatch["status"], "path": str(dispatch_path(task_dir, dispatch["job_id"]).relative_to(root)), "audit": dispatch["audit"]})

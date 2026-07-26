@@ -1671,11 +1671,34 @@ def is_forbidden_file(path: str, forbidden_files: Any) -> bool:
     )
 
 
+def researcher_write_scope_error(task_card: dict[str, Any], path: str) -> str | None:
+    """Keep researcher mutations to the two task-owned research artifact roots."""
+    if task_card.get("role") != "researcher":
+        return None
+    record_uri = task_card.get("record_uri")
+    if not isinstance(record_uri, str):
+        return "researcher task_card has no task-scoped record_uri"
+    normalized_uri = normalize_path(record_uri)
+    suffix = "/hermes/worker_records.jsonl"
+    if normalized_uri is None or not normalized_uri.endswith(suffix):
+        return "researcher task_card has no task-scoped record_uri"
+    task_root = normalized_uri.removesuffix(suffix)
+    normalized_path = normalize_path(path)
+    if normalized_path is None:
+        return "researcher write path is invalid"
+    roots = (f"{task_root}/research", f"{task_root}/hermes/research")
+    if any(normalized_path.startswith(root + "/") for root in roots):
+        return None
+    return "researcher writes are limited to task research artifacts"
+
+
 def is_change_set_allowed(task_card: dict[str, Any], changed_files: Any) -> bool:
     if not isinstance(changed_files, list):
         return False
     for changed_file in changed_files:
         if not isinstance(changed_file, str):
+            return False
+        if researcher_write_scope_error(task_card, changed_file) is not None:
             return False
         if is_forbidden_file(changed_file, task_card.get("forbidden_files")):
             return False
@@ -1699,10 +1722,20 @@ def permission_errors(
         for file_path in changed_files
         if is_forbidden_file(file_path, task_card.get("forbidden_files"))
     ]
+    role_scope = [
+        file_path
+        for file_path in changed_files
+        if researcher_write_scope_error(task_card, file_path) is not None
+    ]
     if outside:
         errors.append(f"outside allowed_files: {', '.join(outside)}")
     if forbidden:
         errors.append(f"matches forbidden_files: {', '.join(forbidden)}")
+    if role_scope:
+        errors.append(
+            "researcher writes are limited to task research artifacts: "
+            + ", ".join(role_scope)
+        )
     return errors
 
 

@@ -29,13 +29,16 @@ The validated dispatch defines:
 - `checkpoint`
 - `resume_from`
 - `record_uri`
-- `hermes_revision`
+- `plan_revision` (the approved plan version that controls staleness)
+- `state_revision` (the progress snapshot when the dispatch was created)
+- `task_revision` / `hermes_revision` compatibility fields
 - `work_package`
 - no more than three `refs`
 
 The dispatch and task card are the contract for a single worker. Execution
 roles bind the current work package. Planner and reviewer task-level work may
-use `work_package: null`. A stale revision is rejected before execution.
+use `work_package: null`. A changed plan revision is rejected before execution;
+a sibling result changing only state revision does not invalidate the packet.
 
 Explicit task refs and task context pins take priority. The dispatch then adds
 only the project background, research plan, or constraints that match the
