@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import inquirer from "inquirer";
+import { execSync } from "node:child_process";
 
 // === External dependency mocks (hoisted by vitest) ===
 
@@ -36,7 +37,10 @@ import { VERSION } from "../../src/constants/version.js";
 import { DIR_NAMES, FILE_NAMES, PATHS } from "../../src/constants/paths.js";
 import { computeHash } from "../../src/utils/template-hash.js";
 import { workflowMdTemplate } from "../../src/templates/trellis/index.js";
-import { replacePythonCommandLiterals } from "../../src/configurators/shared.js";
+import {
+  replacePythonCommandLiterals,
+  resetResolvedPythonCommand,
+} from "../../src/configurators/shared.js";
 
 // A managed template file that update always handles (Python script)
 const MANAGED_FILE = `${PATHS.SCRIPTS}/get_context.py`;
@@ -140,6 +144,13 @@ describe("update() integration", () => {
   }
 
   beforeEach(() => {
+    resetResolvedPythonCommand();
+    vi.mocked(execSync)
+      .mockReset()
+      .mockImplementation((command: string) => {
+        const python = process.platform === "win32" ? "python" : "python3";
+        return command === `${python} --version` ? "Python 3.11.12" : "";
+      });
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-update-int-"));
     vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
     // eslint-disable-next-line @typescript-eslint/no-empty-function
@@ -157,9 +168,14 @@ describe("update() integration", () => {
   });
 
   afterEach(() => {
+    resetResolvedPythonCommand();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("fails clearly when Trellis is not initialized", async () => {
+    await expect(update({})).rejects.toThrow("Trellis is not initialized");
   });
 
   it("#1 same version update is a true no-op (zero file changes, no backup)", async () => {
@@ -363,7 +379,7 @@ describe("update() integration", () => {
 
     const updated = fs.readFileSync(configPath, "utf-8");
     expect(updated).toContain('model = "gpt-5.6-custom"');
-    expect(updated).toContain("max_concurrent_threads_per_session = 3");
+    expect(updated).toContain("max_concurrent_threads_per_session = 1");
     expect(updated).toContain("default_wait_timeout_ms = 120000");
     expect(readHashesV2(hashFilePath())[configRelative]).toBe(
       computeHash(updated),
@@ -375,13 +391,17 @@ describe("update() integration", () => {
 
     const configRelative = ".codex/config.toml";
     const configPath = projectFile(configRelative);
-    const legacy = readProjectFile(configRelative)
-      .replace("# TRELLIS:CODEX_CONFIG:START\n", "")
-      .replace("\n# TRELLIS:CODEX_CONFIG:END", "")
-      .replace("# TRELLIS:CODEX_MODEL_DEFAULTS:START\n", "")
-      .replace("\n# TRELLIS:CODEX_MODEL_DEFAULTS:END", "")
-      .replace("# TRELLIS:CODEX_TABLES:START\n", "")
-      .replace("\n# TRELLIS:CODEX_TABLES:END", "");
+    const legacy =
+      readProjectFile(configRelative)
+        .replace("# TRELLIS:CODEX_CONFIG:START\n", "")
+        .replace("\n# TRELLIS:CODEX_CONFIG:END", "")
+        .replace("# TRELLIS:CODEX_MODEL_DEFAULTS:START\n", "")
+        .replace("\n# TRELLIS:CODEX_MODEL_DEFAULTS:END", "")
+        .replace("# TRELLIS:CODEX_TABLES:START\n", "")
+        .replace("\n# TRELLIS:CODEX_TABLES:END", "")
+        .replace("min_wait_timeout_ms = 120000", "min_wait_timeout_ms = 480000")
+        .replace("default_wait_timeout_ms = 120000\n", "") +
+      '\n[hermes.context_firewall]\nnative_authority = "protocol"\n';
     fs.writeFileSync(configPath, legacy);
 
     await update({});
@@ -390,6 +410,68 @@ describe("update() integration", () => {
     expect(migrated).toContain("# TRELLIS:CODEX_MODEL_DEFAULTS:START");
     expect(migrated).toContain("# TRELLIS:CODEX_MODEL_DEFAULTS:END");
     expect(migrated).not.toContain("# TRELLIS:CODEX_CONFIG:START");
+    expect(migrated).toContain("min_wait_timeout_ms = 480000");
+    expect(migrated).toContain("default_wait_timeout_ms = 480000");
+    expect(migrated).not.toContain("[hermes.context_firewall]");
+  });
+
+  it("automatically migrates a complete legacy custom-model Codex config", async () => {
+    await init({ yes: true, force: true, codex: true });
+
+    const configRelative = ".codex/config.toml";
+    const configPath = projectFile(configRelative);
+    const legacy =
+      readProjectFile(configRelative)
+        .replace("# TRELLIS:CODEX_CONFIG:START\n", "")
+        .replace("\n# TRELLIS:CODEX_CONFIG:END", "")
+        .replace("# TRELLIS:CODEX_MODEL_DEFAULTS:START\n", "")
+        .replace("\n# TRELLIS:CODEX_MODEL_DEFAULTS:END", "")
+        .replace("# TRELLIS:CODEX_TABLES:START\n", "")
+        .replace("\n# TRELLIS:CODEX_TABLES:END", "")
+        .replace('model = "gpt-5.6-sol"', 'model = "gpt-5.6-custom"')
+        .replace(
+          'model_reasoning_effort = "high"',
+          'model_reasoning_effort = "medium"',
+        )
+        .replace("min_wait_timeout_ms = 120000", "min_wait_timeout_ms = 480000")
+        .replace("default_wait_timeout_ms = 120000\n", "") +
+      '\n[hermes.context_firewall]\nnative_authority = "protocol"\n';
+    fs.writeFileSync(configPath, legacy);
+    vi.mocked(inquirer.prompt).mockClear();
+
+    await update({});
+
+    const migrated = fs.readFileSync(configPath, "utf-8");
+    expect(inquirer.prompt).not.toHaveBeenCalled();
+    expect(migrated).toContain('model = "gpt-5.6-custom"');
+    expect(migrated).toContain('model_reasoning_effort = "medium"');
+    expect(migrated).toContain(
+      "# Project-scoped Codex defaults for Trellis workflows.",
+    );
+    expect(migrated).toContain("min_wait_timeout_ms = 480000");
+    expect(migrated).toContain("default_wait_timeout_ms = 480000");
+    expect(migrated).not.toContain("[hermes.context_firewall]");
+  });
+
+  it("re-detects the working Python command before updating hooks", async () => {
+    await init({ yes: true, force: true, codex: true });
+    resetResolvedPythonCommand();
+
+    const fallback = process.platform === "win32" ? "py -3" : "python";
+    vi.mocked(execSync).mockImplementation(((command: string) =>
+      command === `${fallback} --version`
+        ? "Python 3.11.12"
+        : "") as typeof execSync);
+
+    await update({ force: true });
+
+    const hooks = readProjectFile(".codex/hooks.json");
+    expect(hooks).toContain(
+      `"command": "${fallback} -X utf8 .codex/hooks/inject-workflow-state.py"`,
+    );
+    expect(hooks).not.toContain(
+      `"command": "python3 -X utf8 .codex/hooks/inject-workflow-state.py"`,
+    );
   });
 
   it("#4b auto-updates Claude implement agent when the installed template is older but unmodified", async () => {
@@ -1116,6 +1198,57 @@ describe("update() integration", () => {
     // Version must advance to current CLI after the migrate run
     const versionPath = path.join(tmpDir, DIR_NAMES.WORKFLOW, ".version");
     expect(fs.readFileSync(versionPath, "utf-8")).toBe(VERSION);
+  });
+
+  it("stops before writes when both migration paths contain user content", async () => {
+    await setupProject();
+    stageLegacy040Project();
+
+    const oldPath = projectFile(".claude/commands/trellis/before-dev.md");
+    const newPath = projectFile(
+      ".claude/skills/trellis-before-dev/SKILL.md",
+    );
+    fs.writeFileSync(oldPath, "old user content\n");
+    fs.writeFileSync(newPath, "new user content\n");
+    expect(fs.existsSync(oldPath)).toBe(true);
+    expect(fs.existsSync(newPath)).toBe(true);
+
+    const stdinDescriptor = Object.getOwnPropertyDescriptor(
+      process.stdin,
+      "isTTY",
+    );
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: false,
+    });
+    vi.mocked(inquirer.prompt).mockRejectedValueOnce(
+      Object.assign(new Error("stdin is closed"), {
+        code: "ERR_USE_AFTER_CLOSE",
+      }),
+    );
+
+    try {
+      await expect(update({ migrate: true })).rejects.toThrow(
+        "Migration conflict",
+      );
+      expect(inquirer.prompt).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(inquirer.prompt)
+        .mockReset()
+        .mockResolvedValue({ proceed: true });
+      if (stdinDescriptor) {
+        Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
+      } else {
+        Reflect.deleteProperty(process.stdin, "isTTY");
+      }
+    }
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).toBe("0.4.0");
+    expect(
+      fs
+        .readdirSync(projectFile(DIR_NAMES.WORKFLOW))
+        .some((entry) => entry.startsWith(".backup-")),
+    ).toBe(false);
   });
 
   // The [b] Backup-rename path in the confirm prompt promises "keeps a .backup

@@ -32,7 +32,8 @@ function runHermes(
     | "experiment.py"
     | "runner.py"
     | "report.py"
-    | "service.py",
+    | "service.py"
+    | "evidence.py",
   args: string[],
   options: { env?: Record<string, string | undefined> } = {},
 ): { status: number | null; stdout: string; stderr: string } {
@@ -647,6 +648,41 @@ describe("Hermes runtime scripts", () => {
 
     expect(validate.status).toBe(0);
     expect(validate.stdout).toContain("valid");
+  });
+
+  it("treats a missing artifact ledger as empty only when evidence has no artifact refs", () => {
+    writeJsonl(path.join(taskDir, "hermes", "evidence_ledger.jsonl"), [
+      {
+        type: "evidence",
+        id: "ev-no-artifact",
+        timestamp: "2026-06-29T00:00:00Z",
+        source: "repository note",
+        summary: "no artifact is needed",
+        limits: "unit test only",
+        artifact_refs: [],
+        command_refs: [],
+      },
+    ]);
+
+    const noRefs = runHermes(tmpDir, "evidence.py", ["validate", "--task", "01-test"]);
+    expect(noRefs.status, noRefs.stderr).toBe(0);
+
+    writeJsonl(path.join(taskDir, "hermes", "evidence_ledger.jsonl"), [
+      {
+        type: "evidence",
+        id: "ev-dangling-artifact",
+        timestamp: "2026-06-29T00:00:00Z",
+        source: "repository note",
+        summary: "an artifact is claimed",
+        limits: "unit test only",
+        artifact_refs: ["ar-missing"],
+        command_refs: [],
+      },
+    ]);
+    const dangling = runHermes(tmpDir, "evidence.py", ["validate", "--task", "01-test"]);
+    expect(dangling.status).toBe(1);
+    expect(dangling.stderr).toContain("artifact ledger is missing");
+    expect(dangling.stderr).toContain("dangling evidence artifact references");
   });
 
   it("initializes task-scoped experiment and run manifest skeleton paths", () => {

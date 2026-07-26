@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -137,6 +137,32 @@ describe("Agent Context Firewall dispatch CLI", () => {
     };
   }
 
+  function runAsync(args: string[]): Promise<CommandResult> {
+    return new Promise((resolve) => {
+      const child = spawn(
+        PYTHON,
+        [path.join(root, ".trellis", "scripts", "hermes", "dispatch.py"), ...args],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            TRELLIS_HOOKS_ACTIVE: "1",
+            TRELLIS_PLATFORM: "claude",
+          },
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf-8").on("data", (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding("utf-8").on("data", (chunk) => { stderr += chunk; });
+      child.on("close", (status) => resolve({
+        status,
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+      }));
+    });
+  }
+
   function create(
     jobId: string,
     role = "coder",
@@ -260,11 +286,17 @@ describe("Agent Context Firewall dispatch CLI", () => {
         "utf-8",
       ),
     ) as {
+      plan_revision: number;
+      state_revision: number;
+      task_revision: number;
       hermes_revision: number;
       refs: string[];
       body: string;
       audit: { metrics: { body_chars: number; ref_count: number } };
     };
+    expect(dispatch.plan_revision).toBe(4);
+    expect(dispatch.state_revision).toBe(4);
+    expect(dispatch.task_revision).toBe(dispatch.plan_revision);
     expect(dispatch.hermes_revision).toBe(4);
     expect(dispatch.refs).toEqual([".trellis/tasks/demo/prd.md"]);
     expect(dispatch.body.length).toBeLessThanOrEqual(2000);
@@ -327,6 +359,8 @@ describe("Agent Context Firewall dispatch CLI", () => {
     expect(fs.existsSync(
       path.join(taskDir, "hermes", "dispatches", "job-document-drift.dispatch.json"),
     )).toBe(false);
+    const diagnosis = create("job-document-drift-research", "researcher");
+    expect(diagnosis.status, diagnosis.stderr).toBe(0);
   });
 
   it("permits a coder configuration dispatch only for the current task handoff", () => {
@@ -429,6 +463,163 @@ describe("Agent Context Firewall dispatch CLI", () => {
     ]);
   });
 
+  it("keeps dispatch --ref ahead of automatic context pins", () => {
+    fs.writeFileSync(path.join(taskDir, "explicit.md"), "explicit\n");
+    fs.writeFileSync(path.join(taskDir, "pin.md"), "pin\n");
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = ["pin.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const created = run([
+      "create", "--task", "demo", "--job-id", "job-ref-priority", "--role", "planner",
+      "--objective", "Use the explicit source first.", "--ref", "explicit.md",
+    ]);
+    expect(created.status, created.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-ref-priority.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.explicit_refs).toEqual(["explicit.md"]);
+    expect(dispatch.refs).toEqual([
+      ".trellis/tasks/demo/explicit.md",
+      ".trellis/tasks/demo/pin.md",
+    ]);
+  });
+
+  it("uses one explicit ref and only the first two of three automatic context pins", () => {
+    for (const name of ["explicit.md", "pin-a.md", "pin-b.md", "pin-c.md"]) {
+      fs.writeFileSync(path.join(taskDir, name), `${name}\n`);
+    }
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = ["pin-a.md", "pin-b.md", "pin-c.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const created = run([
+      "create", "--task", "demo", "--job-id", "job-three-pins", "--role", "planner",
+      "--objective", "Use the explicit source and bounded pins.", "--ref", "explicit.md",
+    ]);
+    expect(created.status, created.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-three-pins.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.refs).toEqual([
+      ".trellis/tasks/demo/explicit.md",
+      ".trellis/tasks/demo/pin-a.md",
+      ".trellis/tasks/demo/pin-b.md",
+    ]);
+    expect(dispatch.automatic_refs).toEqual(["pin-a.md", "pin-b.md"]);
+  });
+
+  it("does not add automatic pins or project context after three explicit refs", () => {
+    const projectDir = path.join(root, ".trellis", "project");
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, "BACKGROUND.md"), "background\n");
+    fs.writeFileSync(path.join(projectDir, "CONSTRAINTS.md"), "constraints\n");
+    for (const name of ["one.md", "two.md", "three.md", "pin.md"]) {
+      fs.writeFileSync(path.join(taskDir, name), `${name}\n`);
+    }
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = ["pin.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const created = run([
+      "create", "--task", "demo", "--job-id", "job-explicit-full", "--role", "planner",
+      "--objective", "Use only explicit refs.",
+      "--ref", "one.md", "--ref", "two.md", "--ref", "three.md",
+    ]);
+    expect(created.status, created.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-explicit-full.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.refs).toEqual([
+      ".trellis/tasks/demo/one.md",
+      ".trellis/tasks/demo/two.md",
+      ".trellis/tasks/demo/three.md",
+    ]);
+    expect(dispatch.automatic_refs).toEqual([]);
+  });
+
+  it("fills remaining slots from context pins before role-matched project context", () => {
+    const projectDir = path.join(root, ".trellis", "project");
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, "BACKGROUND.md"), "background\n");
+    fs.writeFileSync(path.join(projectDir, "CONSTRAINTS.md"), "constraints\n");
+    fs.writeFileSync(path.join(taskDir, "explicit.md"), "explicit\n");
+    fs.writeFileSync(path.join(taskDir, "pin.md"), "pin\n");
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = ["pin.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const created = run([
+      "create", "--task", "demo", "--job-id", "job-auto-order", "--role", "planner",
+      "--objective", "Use bounded automatic sources.", "--ref", "explicit.md",
+    ]);
+    expect(created.status, created.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-auto-order.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.refs).toEqual([
+      ".trellis/tasks/demo/explicit.md",
+      ".trellis/tasks/demo/pin.md",
+      ".trellis/project/BACKGROUND.md",
+    ]);
+  });
+
+  it("deduplicates an explicit ref that also appears in automatic context", () => {
+    const projectDir = path.join(root, ".trellis", "project");
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, "BACKGROUND.md"), "background\n");
+    fs.writeFileSync(path.join(taskDir, "shared.md"), "shared\n");
+    fs.writeFileSync(path.join(taskDir, "pin.md"), "pin\n");
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = [".trellis/tasks/demo/shared.md", "pin.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const created = run([
+      "create", "--task", "demo", "--job-id", "job-ref-dedupe", "--role", "planner",
+      "--objective", "Avoid duplicate sources.", "--ref", "shared.md",
+    ]);
+    expect(created.status, created.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-ref-dedupe.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.refs).toEqual([
+      ".trellis/tasks/demo/shared.md",
+      ".trellis/tasks/demo/pin.md",
+      ".trellis/project/BACKGROUND.md",
+    ]);
+  });
+
+  it("rejects more than three explicit refs with source and occupancy metrics", () => {
+    for (const name of ["a.md", "b.md", "c.md", "d.md"]) {
+      fs.writeFileSync(path.join(taskDir, name), `${name}\n`);
+    }
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.context_pins = ["a.md", "b.md", "c.md"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
+
+    const rejected = run([
+      "create", "--task", "demo", "--job-id", "job-ref-overflow", "--role", "planner",
+      "--objective", "Too many explicit refs.",
+      "--ref", "a.md", "--ref", "b.md", "--ref", "c.md", "--ref", "d.md",
+    ]);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("too_many_refs");
+    expect(rejected.stderr).toContain("explicit_refs=4");
+    expect(rejected.stderr).toContain("automatic_refs=0");
+    expect(rejected.stderr).toContain("task.context_pins=3");
+  });
+
   it("allows planner and reviewer task-level work without a package", () => {
     expect(create("job-planner", "planner").status).toBe(0);
     expect(
@@ -459,6 +650,256 @@ describe("Agent Context Firewall dispatch CLI", () => {
     expect(reviewRecord.status, reviewRecord.stderr).toBe(0);
   });
 
+  it("allows researchers to write only whitelisted task research artifacts", () => {
+    const allowed = create("job-research-note", "researcher", [
+      "--allowed-file", ".trellis/tasks/demo/research/source-notes.md",
+    ]);
+    expect(allowed.status, allowed.stderr).toBe(0);
+    const nestedAllowed = create("job-hermes-research-note", "researcher", [
+      "--allowed-file", ".trellis/tasks/demo/hermes/research/literature.json",
+    ]);
+    expect(nestedAllowed.status, nestedAllowed.stderr).toBe(0);
+
+    for (const [jobId, file] of [
+      ["job-research-code", "src/app.ts"],
+      ["job-research-run", ".trellis/tasks/demo/hermes/runs/output.json"],
+      ["job-research-claim", ".trellis/tasks/demo/hermes/claim_ledger.jsonl"],
+      ["job-research-state", ".trellis/tasks/demo/task.json"],
+    ]) {
+      const rejected = create(jobId, "researcher", ["--allowed-file", file]);
+      expect(rejected.status).toBe(1);
+      expect(rejected.stderr).toContain("role_write_scope");
+    }
+  });
+
+  it("confirms sibling dispatch results in either order without making the plan stale", () => {
+    expect(create("job-parallel-a").status).toBe(0);
+    expect(create("job-parallel-b").status).toBe(0);
+
+    const second = apply("job-parallel-b", validResult("job-parallel-b"));
+    expect(second.status, second.stderr).toBe(0);
+    const first = apply("job-parallel-a", validResult("job-parallel-a"));
+    expect(first.status, first.stderr).toBe(0);
+
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    expect(task.plan_revision).toBe(4);
+    expect(task.state_revision).toBe(6);
+    expect(task.confirmed_dispatches).toEqual(
+      expect.arrayContaining(["job-parallel-a", "job-parallel-b"]),
+    );
+  });
+
+  it("accepts concurrent identical results once and rejects a later conflicting result", async () => {
+    expect(create("job-idempotent").status).toBe(0);
+    const value = validResult("job-idempotent");
+    const args = [
+      "apply", "--task", "demo", "--job-id", "job-idempotent",
+      "--result-json", JSON.stringify(value),
+    ];
+    const results = await Promise.all([runAsync(args), runAsync(args)]);
+    expect(results.map((item) => item.status)).toEqual([0, 0]);
+
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    expect(task.state_revision).toBe(5);
+    const records = fs.readFileSync(
+      path.join(taskDir, "hermes", "worker_records.jsonl"),
+      "utf-8",
+    ).trim().split("\n").map((line) => JSON.parse(line));
+    expect(records.filter((item) => item.id === "cp-job-idempotent")).toHaveLength(1);
+    expect(records.filter((item) => item.id === "rs-job-idempotent")).toHaveLength(1);
+
+    const conflict = apply("job-idempotent", validResult("job-idempotent", {
+      conclusion: "A different result must not replace the accepted result.",
+    }));
+    expect(conflict.status).toBe(1);
+    expect(conflict.stderr).toContain("result_conflict");
+    expect(JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8")).state_revision).toBe(5);
+
+    const invalidDuplicate = apply("job-idempotent", {});
+    expect(invalidDuplicate.status).toBe(1);
+    expect(invalidDuplicate.stderr).toContain("result_conflict");
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-idempotent.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.status).toBe("confirmed");
+    expect(dispatch.invalid_result_attempts).toBe(0);
+  });
+
+  it("does not let delayed invalid-result bookkeeping block a confirmed dispatch", () => {
+    expect(create("job-delayed-invalid").status).toBe(0);
+    expect(apply("job-delayed-invalid", validResult("job-delayed-invalid")).status).toBe(0);
+
+    const delayed = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        [
+          "import json, sys",
+          "from pathlib import Path",
+          "sys.path.insert(0, '.trellis/scripts')",
+          "from common.dispatch import DispatchError, _record_invalid_result",
+          "task_dir = Path('.trellis/tasks/demo')",
+          "task = json.loads((task_dir / 'task.json').read_text(encoding='utf-8'))",
+          "dispatch = json.loads((task_dir / 'hermes/dispatches/job-delayed-invalid.dispatch.json').read_text(encoding='utf-8'))",
+          "_record_invalid_result(task_dir, task, dispatch, DispatchError('invalid_result_json', 'late invalid output'))",
+        ].join("; "),
+      ],
+      { cwd: root, encoding: "utf-8" },
+    );
+    expect(delayed.status, delayed.stderr).toBe(0);
+
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-delayed-invalid.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.status).toBe("confirmed");
+    expect(dispatch.invalid_result_attempts).toBe(0);
+    expect(task.work_packages[0].status).toBe("running");
+    expect(task.work_packages[0].dispatch_blockers ?? []).toEqual([]);
+  });
+
+  it("recovers a stored result whose task and worker records were not confirmed", () => {
+    expect(create("job-recover").status).toBe(0);
+    const value = validResult("job-recover");
+    expect(apply("job-recover", value).status).toBe(0);
+
+    const recordsPath = path.join(taskDir, "hermes", "worker_records.jsonl");
+    const records = fs.readFileSync(recordsPath, "utf-8").trim().split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((item) => !["cp-job-recover", "rs-job-recover"].includes(item.id));
+    writeJsonl(recordsPath, records);
+    writeJson(path.join(taskDir, "task.json"), baseTask());
+    anchorTask();
+
+    const recovered = apply("job-recover", value);
+    expect(recovered.status, recovered.stderr).toBe(0);
+    const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    expect(task.confirmed_dispatches).toContain("job-recover");
+    const recoveredRecords = fs.readFileSync(recordsPath, "utf-8");
+    expect(recoveredRecords).toContain('"id":"cp-job-recover"');
+    expect(recoveredRecords).toContain('"id":"rs-job-recover"');
+  });
+
+  it("blocks formal work on blocked or closed tasks while allowing scoped diagnosis", () => {
+    const blocked = baseTask({
+      hermes_phase: "blocked",
+      blockers: ["Await a bounded diagnosis"],
+    });
+    writeJson(path.join(taskDir, "task.json"), blocked);
+    anchorTask();
+    expect(create("job-blocked-coder").stderr).toContain("dispatch_gate_blocked");
+    expect(create("job-blocked-review", "reviewer", ["--profile", "closure"]).stderr)
+      .toContain("dispatch_gate_blocked");
+    expect(create("job-blocked-plan", "planner").status).toBe(0);
+    expect(create("job-blocked-research", "researcher").status).toBe(0);
+
+    const closed = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    closed.status = "completed";
+    closed.hermes_phase = "closed";
+    closed.closure_state = "closed";
+    writeJson(path.join(taskDir, "task.json"), closed);
+    const rejected = create("job-closed-plan", "planner");
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("task_closed");
+  });
+
+  it("keeps safe legacy dispatches executable but rechecks legacy researcher writes", () => {
+    expect(create("job-legacy").status).toBe(0);
+    const legacyPath = path.join(taskDir, "hermes", "dispatches", "job-legacy.dispatch.json");
+    const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf-8"));
+    delete legacy.plan_revision;
+    delete legacy.state_revision;
+    legacy.body = "Legacy bounded dispatch body.";
+    writeJson(legacyPath, legacy);
+    const accepted = run(["validate", "--task", "demo", "--job-id", "job-legacy"]);
+    expect(accepted.status, accepted.stderr).toBe(0);
+
+    expect(create("job-legacy-research", "researcher", [
+      "--allowed-file", ".trellis/tasks/demo/research/notes.md",
+    ]).status).toBe(0);
+    const researchPath = path.join(
+      taskDir,
+      "hermes",
+      "dispatches",
+      "job-legacy-research.dispatch.json",
+    );
+    const research = JSON.parse(fs.readFileSync(researchPath, "utf-8"));
+    delete research.plan_revision;
+    delete research.state_revision;
+    research.body = "Legacy researcher dispatch body.";
+    research.allowed_files = ["src/**"];
+    writeJson(researchPath, research);
+    const rejected = run([
+      "validate", "--task", "demo", "--job-id", "job-legacy-research",
+    ]);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("role_write_scope");
+  });
+
+  it("generates a fresh job id when the same objective is dispatched after a state update", () => {
+    const args = [
+      "create", "--task", "demo", "--role", "planner",
+      "--objective", "Repeat the same bounded planning check.",
+    ];
+    const first = run(args);
+    expect(first.status, first.stderr).toBe(0);
+    const firstJob = JSON.parse(first.stdout).job_id as string;
+    expect(
+      apply(firstJob, validResult(firstJob, { changed_files: [] })).status,
+    ).toBe(0);
+
+    const second = run(args);
+    expect(second.status, second.stderr).toBe(0);
+    const secondJob = JSON.parse(second.stdout).job_id as string;
+    expect(secondJob).not.toBe(firstJob);
+  });
+
+  it("keeps the objective budget independent from structured dispatch fields and audits rejected creates", () => {
+    const longObjective = "o".repeat(2000);
+    const accepted = run([
+      "create", "--task", "demo", "--job-id", "job-long-objective", "--role", "planner",
+      "--objective", longObjective,
+    ]);
+    expect(accepted.status, accepted.stderr).toBe(0);
+    const dispatch = JSON.parse(fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatches", "job-long-objective.dispatch.json"),
+      "utf-8",
+    ));
+    expect(dispatch.body.length).toBeGreaterThan(2000);
+    expect(dispatch.audit.metrics.readable_body_chars).toBe(2000);
+
+    const overBudget = run([
+      "create", "--task", "demo", "--job-id", "job-over-objective", "--role", "planner",
+      "--objective", "o".repeat(2001),
+    ]);
+    expect(overBudget.status).toBe(1);
+    expect(overBudget.stderr).toContain("dispatch_too_long");
+    expect(overBudget.stderr).toContain("readable_body_chars=2001");
+    expect(overBudget.stderr).toContain("fixed_protocol_chars=");
+
+    const token = `github_pat_${"A".repeat(24)}`;
+    const rejected = run([
+      "create", "--task", "demo", "--job-id", "job-redacted-create", "--role", "planner",
+      "--objective", `Do not persist ${token} from /home/alice/private.md`,
+    ]);
+    expect(rejected.status).toBe(1);
+    const rejectedJobId = run([
+      "create", "--task", "demo", "--job-id", token, "--role", "planner",
+      "--objective", "Reject a secret-shaped job id without persisting it.",
+    ]);
+    expect(rejectedJobId.status).toBe(1);
+    const auditText = fs.readFileSync(
+      path.join(taskDir, "hermes", "dispatch_audit.jsonl"),
+      "utf-8",
+    );
+    expect(auditText).toContain("dispatch_rejected");
+    expect(auditText).toContain("objective_chars");
+    expect(auditText).not.toContain(token);
+    expect(auditText).not.toContain("/home/alice/private.md");
+  });
+
   it("requires a runner checking coder work to bind the coder job", () => {
     expect(create("job-parent-coder", "coder").status).toBe(0);
     const unbound = create("job-unbound-runner", "runner", [
@@ -474,15 +915,26 @@ describe("Agent Context Firewall dispatch CLI", () => {
     expect(bound.status, bound.stderr).toBe(0);
   });
 
-  it("rejects missing jobs, stale revisions, and execution without the current package", () => {
+  it("rejects missing jobs and stale plans, while state revisions keep a plan dispatch valid", () => {
     const missing = run(["validate", "--task", "demo", "--job-id", "missing"]);
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain("missing_dispatch");
 
     expect(create("job-stale").status).toBe(0);
     const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
+    task.plan_revision = 4;
+    task.task_revision = 4;
+    task.state_revision = 5;
     task.hermes_revision = 5;
     writeJson(path.join(taskDir, "task.json"), task);
+    const currentPlan = run(["validate", "--task", "demo", "--job-id", "job-stale"]);
+    expect(currentPlan.status, currentPlan.stderr).toBe(0);
+
+    task.plan_revision = 5;
+    task.task_revision = 5;
+    task.definition_of_done = ["A revised plan requirement"];
+    writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
     const stale = run(["validate", "--task", "demo", "--job-id", "job-stale"]);
     expect(stale.status).toBe(1);
     expect(stale.stderr).toContain("stale_dispatch");
@@ -510,6 +962,8 @@ describe("Agent Context Firewall dispatch CLI", () => {
       "--objective", "Plan", "--ref", "a.md", "--ref", "b.md", "--ref", "c.md", "--ref", "d.md",
     ]);
     expect(tooMany.stderr).toContain("too_many_refs");
+    expect(tooMany.stderr).toContain("explicit_refs=4");
+    expect(tooMany.stderr).toContain("automatic_refs=0");
     for (const [job, ref, code] of [
       ["job-missing-ref", "missing.md", "invalid_ref"],
       ["job-abs-ref", path.join(root, "src", "app.ts"), "absolute_user_path"],
@@ -575,8 +1029,8 @@ describe("Agent Context Firewall dispatch CLI", () => {
       ),
     ) as { forbidden_files: string[]; refs: string[] };
     expect(dispatch.refs).toEqual([
-      "src/app.ts",
       ".trellis/tasks/demo/prd.md",
+      "src/app.ts",
     ]);
     expect(dispatch.forbidden_files).toContain("generated/**");
   });
@@ -809,7 +1263,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
     expect(prompt.length).toBeLessThanOrEqual(2000);
   });
 
-  it("denies Claude Hermes dispatch without a job, with stale state, or in async mode", () => {
+  it("denies Claude Hermes dispatch without a job, with a stale plan, or in async mode", () => {
     const missing = runHook("inject-subagent-context.py", {
       cwd: root,
       tool_name: "Agent",
@@ -820,8 +1274,11 @@ describe("Agent Context Firewall dispatch CLI", () => {
 
     expect(create("job-hook-stale").status).toBe(0);
     const task = JSON.parse(fs.readFileSync(path.join(taskDir, "task.json"), "utf-8"));
-    task.hermes_revision += 1;
+    task.plan_revision = 5;
+    task.task_revision = 5;
+    task.definition_of_done = ["A changed hook plan"];
     writeJson(path.join(taskDir, "task.json"), task);
+    anchorTask();
     const stale = runHook("inject-subagent-context.py", {
       cwd: root,
       tool_name: "Agent",
@@ -829,7 +1286,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
       session_id: "firewall-session",
     });
     expect(JSON.parse(stale.stdout).hookSpecificOutput.permissionDecisionReason).toContain(
-      "dispatch revision does not match",
+      "dispatch plan revision does not match",
     );
 
     writeJson(path.join(taskDir, "task.json"), baseTask());
@@ -1041,7 +1498,7 @@ describe("Agent Context Firewall dispatch CLI", () => {
       fs.readFileSync(path.join(taskDir, "hermes", "dispatches", "job-replacement.dispatch.json"), "utf-8"),
     );
     expect(oldDispatch.status).toBe("superseded");
-    expect(replacement.task_revision).toBe(task.hermes_revision);
+    expect(replacement.task_revision).toBe(task.plan_revision);
   });
 
   it("blocks Stop for unconfirmed results, undisposed packages, and pending close", () => {

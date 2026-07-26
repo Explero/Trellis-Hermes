@@ -121,7 +121,7 @@ describe("codex getConfigTemplate", () => {
     expect(config.content).toContain("# TRELLIS:CODEX_CONFIG:END");
     expect(config.content).toContain("# TRELLIS:CODEX_MODEL_DEFAULTS:START");
     expect(config.content).toContain("# TRELLIS:CODEX_MODEL_DEFAULTS:END");
-    expect(config.content).toContain('native_authority = "protocol"');
+    expect(config.content).not.toContain("[hermes.context_firewall]");
     expect(config.content).not.toContain("strict_authority");
 
     const minimum = Number(

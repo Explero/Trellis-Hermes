@@ -607,6 +607,12 @@ describe("trellis template constants", () => {
     expect(templates.get("schemas/result-envelope.schema.json")).toContain(
       "uncertainties",
     );
+    expect(templates.get("schemas/result-envelope.schema.json")).toContain(
+      "plan_revision",
+    );
+    expect(templates.get("schemas/result-envelope.schema.json")).toContain(
+      "state_revision",
+    );
   });
 });
 
