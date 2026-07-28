@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
+import subprocess
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -2114,6 +2115,110 @@ def audit_closure(
 
     status = "all_met" if not gaps else "blocked" if blockers or data.get("hermes_phase") == "blocked" else "has_gaps"
     return {"status": status, "gaps": gaps, "mode": mode, "warnings": warnings}
+
+
+def record_closure_audit_attempt(
+    task_dir: Path,
+    data: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    command: str,
+) -> None:
+    """Record a bounded receipt so Stop does not repeat a rejected close loop."""
+    path = task_dir / "hermes" / "last-closure-audit.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    gaps = [item for item in result.get("gaps") or [] if isinstance(item, dict)]
+    if not write_json_atomic(path, {
+        "schema": "hermes-closure-audit/v1",
+        "command": command,
+        "status": result.get("status"),
+        "plan_revision": plan_revision(data),
+        "state_revision": state_revision(data),
+        "runtime_revision": closure_runtime_revision(task_dir),
+        "gap_count": len(gaps),
+        "gaps": [
+            {
+                "work_package": item.get("work_package"),
+                "missing": item.get("missing"),
+                "next_action": item.get("next_action"),
+            }
+            for item in gaps[:3]
+        ],
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }):
+        raise ClosureError("cannot record the closure audit receipt")
+
+
+def closure_runtime_revision(task_dir: Path) -> str:
+    """Hash structured records plus local work that can invalidate an audit."""
+    digest = hashlib.sha256()
+    repo_root = get_repo_root(task_dir)
+    receipt_path = task_dir / "hermes" / "last-closure-audit.json"
+    paths = sorted((task_dir / "hermes" / "dispatches").glob("*.dispatch.json"))
+    paths.extend([
+        task_dir / "hermes" / "worker_records.jsonl",
+        task_dir / "hermes" / "run_manifest.jsonl",
+    ])
+
+    for directory in (
+        task_dir / "research",
+        task_dir / "hermes" / "research",
+        task_dir / "hermes" / "reviews",
+    ):
+        if directory.is_dir():
+            paths.extend(sorted(path for path in directory.rglob("*") if path.is_file()))
+
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=repo_root,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        status = None
+    if status is not None and status.returncode == 0:
+        for entry in status.stdout.split("\0"):
+            if not entry:
+                continue
+            raw_path = entry[3:] if len(entry) >= 3 and entry[2] == " " else entry
+            normalized = raw_path.replace("\\", "/").removeprefix("./")
+            if not normalized or normalized.startswith(".trellis/.runtime/"):
+                continue
+            candidate = repo_root / normalized
+            if candidate == receipt_path:
+                continue
+            paths.append(candidate)
+
+    seen: set[str] = set()
+    for path in paths:
+        try:
+            relative = path.relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
+        if relative in seen or path == receipt_path:
+            continue
+        seen.add(relative)
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            stat = path.stat()
+        except OSError:
+            digest.update(b"missing")
+            digest.update(b"\0")
+            continue
+        digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode("ascii"))
+        digest.update(b"\0")
+        if stat.st_size <= 1024 * 1024:
+            try:
+                digest.update(path.read_bytes())
+            except OSError:
+                digest.update(b"unreadable")
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def _is_blank_bootstrap(data: dict[str, Any]) -> bool:

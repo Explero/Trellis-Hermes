@@ -33,6 +33,22 @@ function hasPython(): boolean {
   }
 }
 
+function writeClaudeVersionStub(directory: string, version = "2.1.121"): string {
+  const unixPath = path.join(directory, "claude");
+  fs.writeFileSync(
+    unixPath,
+    `#!/bin/sh\nprintf '%s\\n' '${version} (Claude Code)'\n`,
+    "utf-8",
+  );
+  fs.chmodSync(unixPath, 0o755);
+  fs.writeFileSync(
+    path.join(directory, "claude.cmd"),
+    `@echo off\r\necho ${version} (Claude Code)\r\n`,
+    "utf-8",
+  );
+  return `${directory}${path.delimiter}${process.env.PATH ?? ""}`;
+}
+
 function writeTaskArtifacts(
   repoRoot: string,
   taskName: string,
@@ -323,12 +339,14 @@ function runPreToolUseHook(
   const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-pretool-"));
   const scriptPath = path.join(scriptDir, "inject-subagent-context.py");
   fs.writeFileSync(scriptPath, hook.content);
+  const claudePath = writeClaudeVersionStub(scriptDir);
   try {
     const result = spawnSync(PYTHON, [scriptPath], {
       cwd,
       encoding: "utf-8",
       env: {
         ...process.env,
+        PATH: claudePath,
         ...env,
       },
       input: JSON.stringify(input),
@@ -365,6 +383,7 @@ function runHermesRuntimeGuard(
   );
   const scriptPath = path.join(scriptDir, "hermes-runtime-guard.py");
   fs.writeFileSync(scriptPath, hook.content);
+  const claudePath = writeClaudeVersionStub(scriptDir);
   try {
     const result = spawnSync(PYTHON, [scriptPath], {
       cwd,
@@ -372,6 +391,7 @@ function runHermesRuntimeGuard(
       env: {
         ...process.env,
         CLAUDE_PROJECT_DIR: cwd,
+        PATH: claudePath,
         ...env,
       },
       input: JSON.stringify(input),
@@ -2229,10 +2249,10 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       session_id: "test-session",
     });
     expect(stop.status).toBe(0);
-    const decision = parseDecision(stop);
-    expect(decision.additionalContext).toContain("compatibility warning");
-    expect(decision.additionalContext).toContain("sole non-reviewer candidate");
-    expect(decision.additionalContext).toContain("parent_job_id");
+    const decision = JSON.parse(stop.stdout) as { systemMessage?: string };
+    expect(decision.systemMessage).toContain("compatibility warning");
+    expect(decision.systemMessage).toContain("sole non-reviewer candidate");
+    expect(decision.systemMessage).toContain("parent_job_id");
   });
 
   it("blocks ambiguous legacy reviewer records instead of guessing by time", () => {
@@ -2384,6 +2404,21 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       "python3 ./.trellis/scripts/closure.py repair --task demo",
       "python3 ./.trellis/scripts/closure.py audit --task demo",
       "python3 ./.trellis/scripts/closure.py close --task demo",
+      "python3 -X utf8 ./.trellis/scripts/task.py current --source",
+      "python3 -X utf8 ./.trellis/scripts/closure.py plan --task demo --intent bounded",
+      "python3 ./.trellis/scripts/get_context.py --mode phase --step 1.2 --platform codex",
+      "python3 ./.trellis/scripts/get_context.py --json --mode packages",
+      "python3 ./.trellis/scripts/hermes/experiment.py validate --task demo",
+      "python3 ./.trellis/scripts/hermes/validate.py --task demo --kind worker",
+      "python3 ./.trellis/scripts/closure.py --help",
+      "python3 ./.trellis/scripts/hermes/dispatch.py --help",
+      "cat .trellis/tasks/demo/task.json",
+      "head -n 20 .trellis/workflow.md",
+      "sed -n '1,20p' .trellis/tasks/demo/task.json",
+      "rg -n task .trellis/tasks/demo",
+      "grep -n -- task .trellis/tasks/demo/task.json",
+      "ls -la .trellis/tasks/demo",
+      "pwd",
       "git branch --show-current",
       "git status --short -- src/app.ts",
       "git diff --name-only -- src/app.ts",
@@ -2447,9 +2482,11 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       "git diff --no-index left right",
       "git diff --name-only -- .env.local",
       "git status --short -- .envrc",
-      "cat .trellis/tasks/demo/task.json",
       "jq . .trellis/tasks/demo/task.json",
-      "python3 ./.trellis/scripts/hermes/experiment.py validate --task demo",
+      "cat .env.local",
+      "sed -i 's/a/b/' .trellis/tasks/demo/task.json",
+      "grep -f patterns.txt -- .trellis/tasks/demo/task.json",
+      "rg --pre ./filter task -- .trellis/tasks/demo",
       "python3 ./.trellis/scripts/hermes/runner.py run --task demo",
       "python3 ./.trellis/scripts/closure.py handoff --task demo",
       "python3 ./.trellis/scripts/task.py archive demo",
@@ -2494,6 +2531,61 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
     );
   });
 
+  it("keeps ordinary Trellis reviewers outside the formal dispatch bridge", () => {
+    writeHermesWorkerRecords([
+      taskCard("job-review", "reviewer"),
+      heartbeat("job-review"),
+    ]);
+    const identity = {
+      agent_id: "ordinary-review-agent",
+      subagent_type: "trellis-code-review",
+      session_id: "ordinary-review-session",
+    };
+
+    const read = runHermesRuntimeGuard(repoRoot, {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      ...identity,
+      tool_name: "Read",
+      tool_input: { file_path: "src/app.ts" },
+    });
+    expect(read.status).toBe(0);
+    expect(read.stdout).toBe("");
+
+    const write = runHermesRuntimeGuard(repoRoot, {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      ...identity,
+      tool_name: "Write",
+      tool_input: { file_path: "src/app.ts" },
+    });
+    const writeDecision = parseDecision(write);
+    expect(writeDecision.permissionDecision).toBe("deny");
+    expect(writeDecision.permissionDecisionReason).toContain(
+      "reviewer cannot write implementation files",
+    );
+    expect(writeDecision.permissionDecisionReason).not.toContain("dispatch binding");
+  });
+
+  it("keeps legacy bridge agents behind formal dispatch binding", () => {
+    writeHermesWorkerRecords([
+      taskCard("job-review", "reviewer"),
+      heartbeat("job-review"),
+    ]);
+    const result = runHermesRuntimeGuard(repoRoot, {
+      cwd: repoRoot,
+      hook_event_name: "PreToolUse",
+      agent_id: "legacy-check-agent",
+      subagent_type: "trellis-check",
+      tool_name: "Read",
+      tool_input: { file_path: "src/app.ts" },
+      session_id: "legacy-check-session",
+    });
+    const decision = parseDecision(result);
+    expect(decision.permissionDecision).toBe("deny");
+    expect(decision.permissionDecisionReason).toMatch(/binding|dispatch/);
+  });
+
   it("binds common subagent identity fields to their task-card role", () => {
     const identities: [Record<string, string>, string][] = [
       [{ subagent_type: "coder" }, "coder"],
@@ -2530,6 +2622,8 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       if (role === "coder") {
         expect(decision.permissionDecision).not.toBe("deny");
         expect(decision.additionalContext).toContain("Hermes Runtime");
+        expect(decision.additionalContext).toContain("main agent or runner");
+        expect(decision.additionalContext).not.toContain("hermes/validate.py");
       } else {
         expect(decision.permissionDecision).toBe("deny");
         expect(decision.permissionDecisionReason).not.toContain(
@@ -3016,7 +3110,7 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
     expect(payload.reason).not.toContain("private-cwd");
   });
 
-  it("blocks SubagentStop when Hermes worker records are invalid", () => {
+  it("does not apply main Stop record gates to SubagentStop", () => {
     const hermesDir = path.join(
       repoRoot,
       ".trellis",
@@ -3048,12 +3142,7 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
     });
 
     expect(result.status).toBe(0);
-    const payload = JSON.parse(result.stdout) as {
-      decision?: string;
-      reason?: string;
-    };
-    expect(payload.decision).toBe("block");
-    expect(payload.reason).toContain("missing task_card");
+    expect(result.stdout).toBe("");
   });
 
   it("blocks Stop for timed-out Hermes jobs without mutating RecordBus", () => {
@@ -3166,11 +3255,12 @@ describe.skipIf(!hasPython())("hermes runtime guard hook", () => {
       "Hermes Runtime",
     );
     expect(payload.hookSpecificOutput?.additionalContext).toContain(
-      "validate.py",
+      "main agent or runner",
     );
     expect(payload.hookSpecificOutput?.additionalContext).toContain(
-      "guard.py changed-files check",
+      "after the Result Envelope is accepted",
     );
+    expect(payload.hookSpecificOutput?.additionalContext).not.toContain("validate.py");
   });
 
   it("denies PreToolUse write tools when the current tool_input targets unauthorized files", () => {

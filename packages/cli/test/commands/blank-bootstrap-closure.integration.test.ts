@@ -134,4 +134,73 @@ describe("empty repository bootstrap closure", () => {
       process.chdir(cwd);
     }
   });
+
+  it("exposes complete Codex launch input through public commands after initialization", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-public-journey-"));
+    roots.push(root);
+    const cwd = process.cwd();
+    process.chdir(root);
+    try {
+      await init({ yes: true, force: true, user: "alice", codex: true });
+      const closure = (args: string[]) => run(root, "closure.py", args);
+      const dispatch = (args: string[]) => run(root, "hermes/dispatch.py", args);
+      const prd = path.join(root, ".trellis", "tasks", "00-bootstrap-guidelines", "prd.md");
+      fs.appendFileSync(
+        prd,
+        [
+          "",
+          "## Decision",
+          "Complete the bounded bootstrap package.",
+          "",
+          "## Rationale",
+          "The public launch contract must be usable before implementation starts.",
+          "",
+          "## Evidence",
+          "The generated task contract.",
+          "",
+          "## Alternatives",
+          "Derive the launch task name from an internal helper.",
+          "",
+          "## Failure Conditions",
+          "The public run command omits an input required by the host.",
+          "",
+        ].join("\n"),
+        "utf-8",
+      );
+      expect(closure([
+        "grill", "--task", "00-bootstrap-guidelines", "--complete",
+        "--decision-ref", "prd.md",
+      ]).status).toBe(0);
+      expect(closure(["validate", "--task", "00-bootstrap-guidelines"]).status).toBe(0);
+      expect(closure([
+        "package-start", "--task", "00-bootstrap-guidelines", "--package-id", "WP1",
+      ]).status).toBe(0);
+
+      const created = dispatch([
+        "create", "--task", "00-bootstrap-guidelines",
+        "--job-id", "job-public-codex",
+        "--role", "coder", "--profile", "implementation",
+        "--work-package", "WP1", "--objective", "Complete the bounded package",
+        "--allowed-file", "src/**", "--platform", "codex",
+      ]);
+      expect(created.status, created.stderr).toBe(0);
+      const started = dispatch([
+        "run", "--task", "00-bootstrap-guidelines",
+        "--job-id", "job-public-codex", "--platform", "codex",
+      ]);
+      expect(started.status, started.stderr).toBe(0);
+      const output = JSON.parse(started.stdout) as {
+        job_id: string;
+        platform: string;
+        launch: { task_name: string; message: string; fork_turns: string };
+      };
+      expect(output.job_id).toBe("job-public-codex");
+      expect(output.platform).toBe("codex");
+      expect(output.launch.task_name).toMatch(/^hermes_coder_[a-f0-9]{16}$/);
+      expect(output.launch.message).toContain("job_id: job-public-codex");
+      expect(output.launch.fork_turns).toBe("none");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
 });

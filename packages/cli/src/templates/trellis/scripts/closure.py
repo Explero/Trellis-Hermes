@@ -31,6 +31,7 @@ from common.closure import (
     pending_approval_summaries,
     plan_closure,
     repair_closure,
+    record_closure_audit_attempt,
     resolve_closure_task,
     set_research_route,
     start_package,
@@ -312,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "audit":
             result = audit_closure(task_dir, data, write_report=not args.no_report)
+            record_closure_audit_attempt(task_dir, data, result, command="audit")
             _print_audit(result, args.json)
             return 0 if result["status"] == "all_met" else 1
         if args.command == "repair":
@@ -324,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "close":
             result = close_task(task_dir, data, actor=actor)
+            record_closure_audit_attempt(task_dir, data, result, command="close")
             _print_audit(result, args.json)
             return 0 if result["status"] == "all_met" else 1
         return 2

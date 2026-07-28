@@ -1927,7 +1927,11 @@ def parse_simple_yaml(content: str) -> dict[str, Any]:
     return result
 
 
-def validate_experiment_config(path: Path) -> list[str]:
+def validate_experiment_config(
+    path: Path,
+    *,
+    allow_missing_required_preflight: bool = False,
+) -> list[str]:
     parsed, errors = load_experiment_config(path)
     if errors:
         return errors
@@ -1967,7 +1971,11 @@ def validate_experiment_config(path: Path) -> list[str]:
     if not isinstance(parsed.get("artifact_dir"), str) or not parsed["artifact_dir"].strip():
         return [f"{path}: artifact_dir must be a non-empty string"]
 
-    _, preflight_errors = validate_data_preflight(path, parsed)
+    _, preflight_errors = validate_data_preflight(
+        path,
+        parsed,
+        allow_missing_required=allow_missing_required_preflight,
+    )
     return preflight_errors
 
 
@@ -2040,6 +2048,8 @@ def _load_preflight_checks(path: Path) -> tuple[dict[str, Any], str | None]:
 def validate_data_preflight(
     path: Path,
     experiment: dict[str, Any],
+    *,
+    allow_missing_required: bool = False,
 ) -> tuple[list[Path], list[str]]:
     required, task_errors = _task_requires_data_preflight(path)
     if task_errors:
@@ -2047,6 +2057,8 @@ def validate_data_preflight(
     preflight = experiment.get("data_preflight")
     if preflight is None:
         if required:
+            if allow_missing_required:
+                return [], []
             return [], [f"{path}: data_preflight is required for exploration changes to dataset, split, or preprocessing"]
         return [], []
     if not isinstance(preflight, dict):

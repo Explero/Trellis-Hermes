@@ -794,6 +794,14 @@ def _async_agent_requested(tool_input: dict[str, Any]) -> bool:
     return isinstance(mode, str) and mode.casefold() in {"async", "background"}
 
 
+def _tool_call_id(input_data: dict[str, Any]) -> str | None:
+    for key in ("tool_use_id", "toolUseId", "tool_call_id", "toolCallId"):
+        value = input_data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _is_hermes_closure_task(task: dict[str, Any]) -> bool:
     return bool(task) and any(
         key in task for key in ("closure_state", "hermes_phase", "work_packages")
@@ -807,6 +815,7 @@ def _prepare_claude_firewall_dispatch(
     original_prompt: str,
     tool_input: dict[str, Any],
     session_id: str | None,
+    tool_call_id: str | None,
 ) -> str:
     if _async_agent_requested(tool_input):
         raise ValueError("Hermes Agent dispatch must be synchronous so a final result can be validated.")
@@ -827,8 +836,18 @@ def _prepare_claude_firewall_dispatch(
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     try:
+        from common.firewall import claude_agent_output_replacement_status  # type: ignore[import-not-found]
         from common.dispatch import prepare_dispatch_for_agent  # type: ignore[import-not-found]
 
+        capability = claude_agent_output_replacement_status()
+        if not capability["supported"]:
+            detected = capability.get("version") or "unknown"
+            required = capability["minimum_version"]
+            raise ValueError(
+                "claude_host_unsupported: Claude Code "
+                f"{detected} cannot replace built-in Agent output; "
+                f"update to {required} or newer with `claude update` before launching Hermes agents"
+            )
         dispatch = prepare_dispatch_for_agent(
             Path(repo_root) / task_dir,
             task,
@@ -836,10 +855,13 @@ def _prepare_claude_firewall_dispatch(
             job_id,
             platform="claude",
             role=role,
-            session_id=session_id,
+            host_session_id=session_id,
+            tool_call_id=tool_call_id,
         )
     except (ImportError, ValueError) as exc:
-        raise ValueError(str(exc)) from exc
+        code = getattr(exc, "code", None)
+        message = f"{code}: {exc}" if isinstance(code, str) and code else str(exc)
+        raise ValueError(message) from exc
     return str(dispatch["body"])
 
 
@@ -1438,7 +1460,13 @@ def main():
                 subagent_type,
                 original_prompt,
                 normalized_tool_input,
-                str(input_data.get("session_id") or "") or None,
+                str(
+                    input_data.get("session_id")
+                    or input_data.get("sessionId")
+                    or os.environ.get("TRELLIS_CONTEXT_ID")
+                    or ""
+                ) or None,
+                _tool_call_id(input_data),
             )
         except ValueError as exc:
             deny_pretooluse(f"Hermes Context Firewall: {exc}")

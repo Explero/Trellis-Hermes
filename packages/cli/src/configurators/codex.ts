@@ -82,8 +82,8 @@ export async function configureCodex(cwd: string): Promise<void> {
   ensureDir(codexAgentsRoot);
 
   // Codex is a class-2 (pull-based) platform: sub-agent context is not pushed
-  // by Task hooks, so sub-agents must load Trellis context themselves via the
-  // prelude injected here. Hermes PreToolUse still guards local writes.
+  // by Task hooks, so sub-agents load only dispatch-authorized refs themselves.
+  // Hermes PreToolUse reserves and binds the dispatch before local tool use.
   for (const agent of applyPullBasedPreludeToml(getAllAgents())) {
     await writeFile(
       path.join(codexAgentsRoot, `${agent.name}.toml`),
@@ -95,9 +95,9 @@ export async function configureCodex(cwd: string): Promise<void> {
   const hooksDir = path.join(codexRoot, "hooks");
   ensureDir(hooksDir);
 
-  // Codex-specific hook files. hooks.json registers UserPromptSubmit plus
-  // Hermes PreToolUse / Stop gates; session-start.py is retained as a compact
-  // compatibility template and regression surface.
+  // Codex-specific hook files. hooks.json registers workflow injection plus
+  // Hermes launch, tool, result, and Stop gates; session-start.py is retained
+  // as a compact compatibility template and regression surface.
   for (const hook of getAllHooks()) {
     await writeFile(
       path.join(hooksDir, hook.name),
@@ -105,8 +105,8 @@ export async function configureCodex(cwd: string): Promise<void> {
     );
   }
 
-  // Shared workflow-state and Hermes guard hooks. Sub-agent context is
-  // pull-based (class-2), so inject-subagent-context.py is not installed.
+  // Shared workflow-state and Hermes guard hooks. Dispatch refs stay
+  // pull-based, so inject-subagent-context.py is not installed.
   await writeSharedHooks(hooksDir, "codex");
 
   // Hooks config → .codex/hooks.json

@@ -722,6 +722,76 @@ describe("task.py Hermes lifecycle", () => {
     }
   });
 
+  it("restores an older exploration task missing data_preflight but keeps execution validation strict", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-task-hermes-"));
+    try {
+      writeTaskRuntime(root);
+      const taskDir = path.join(root, ".trellis", "tasks", "01-old-exploration");
+      writeProjectFile(
+        root,
+        ".trellis/tasks/01-old-exploration/task.json",
+        JSON.stringify({
+          id: "01-old-exploration",
+          title: "Old exploration",
+          status: "planning",
+          hermes_phase: "planning",
+          closure_state: "open",
+          closure_mode: "lean",
+          research_route: "exploration",
+          research_change_fields: ["dataset"],
+          intent: "Revisit an older dataset exploration",
+          in_scope: ["dataset"],
+          out_of_scope: [],
+          definition_of_done: [],
+          work_packages: [],
+          blockers: [],
+          repair_count: 0,
+          max_repair_count: 1,
+        }, null, 2),
+      );
+
+      const result = spawnSync(
+        "python3",
+        [path.join(root, ".trellis", "scripts", "task.py"), "start", taskDir],
+        {
+          cwd: root,
+          encoding: "utf-8",
+          env: { ...process.env, TRELLIS_CONTEXT_ID: "old-exploration-session" },
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("complete data_preflight before formal execution");
+      expect(result.stdout).toContain("selected for planning and migration only");
+
+      const selection = spawnSync(
+        "python3",
+        [
+          path.join(root, ".trellis", "scripts", "hermes", "experiment.py"),
+          "validate", "--task", "01-old-exploration", "--selection", "--json",
+        ],
+        { cwd: root, encoding: "utf-8" },
+      );
+      expect(selection.status).toBe(0);
+      expect(JSON.parse(selection.stdout)).toMatchObject({
+        status: "valid",
+        planning_only: true,
+      });
+
+      const strict = spawnSync(
+        "python3",
+        [
+          path.join(root, ".trellis", "scripts", "hermes", "experiment.py"),
+          "validate", "--task", "01-old-exploration",
+        ],
+        { cwd: root, encoding: "utf-8" },
+      );
+      expect(strict.status).toBe(1);
+      expect(strict.stderr).toContain("data_preflight is required");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("blocks task start when Hermes experiment validation fails", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-task-hermes-"));
     try {

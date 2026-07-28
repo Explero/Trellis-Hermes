@@ -24,6 +24,13 @@ If you're using Codex or another agent-capable tool, additional project-scoped h
 - If evidence conflicts or a critical assumption fails, mark the task blocked and use an approved amendment before continuing.
 - Keep context progressive and minimal: start from the Task Capsule and direct references, then read larger records only when needed.
 
+## Fix And Release Integrity
+
+- Treat documented public commands and their returned fields as the user contract. Do not calculate hidden launch inputs or give journey tests more runtime knowledge than a user.
+- Verify internal logic, installed-project behavior, real host contracts, and release readiness separately. Packaging or update changes require a built or packed artifact smoke test.
+- User customization is not template lag. Use the stored template baseline receipt before declaring a skipped compatibility file outdated.
+- Freeze affected public invariants before implementation. After deterministic checks, run one independent release review and only a targeted confirmation for blocking findings and their changed surface.
+
 Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `research-trellis update`.
 
 <!-- TRELLIS:END -->

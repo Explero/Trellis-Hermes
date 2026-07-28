@@ -18,6 +18,7 @@ const packedCliRequiredFiles = [
   "package/LICENSE",
   "package/COPYRIGHT",
   "package/package.json",
+  "package/dist/templates/hermes-runtime-compatibility.json",
   "package/dist/templates/trellis/hermes/config.yaml",
   "package/dist/templates/trellis/hermes/HERMES_MAIN_AGENT_BOOT_GUARD.md",
   "package/dist/templates/trellis/hermes/state_machine.yaml",
@@ -28,7 +29,9 @@ const packedCliRequiredFiles = [
   "package/dist/templates/trellis/scripts/common/dispatch.py",
   "package/dist/templates/trellis/hermes/schemas/result-envelope.schema.json",
   "package/dist/templates/shared-hooks/hermes-runtime-guard.py",
+  "package/dist/templates/shared-hooks/inject-subagent-context.py",
   "package/dist/templates/shared-hooks/inject-workflow-state.py",
+  "package/dist/templates/codex/hooks.json",
   "package/dist/templates/common/commands/status.md",
   "package/dist/templates/common/commands/handoff.md",
 ];
@@ -299,6 +302,14 @@ describe("release-preflight verify-packed-cli", () => {
     {
       label: "the handoff command template",
       missingFile: "package/dist/templates/common/commands/handoff.md",
+    },
+    {
+      label: "the Codex hook registration template",
+      missingFile: "package/dist/templates/codex/hooks.json",
+    },
+    {
+      label: "the subagent context hook template",
+      missingFile: "package/dist/templates/shared-hooks/inject-subagent-context.py",
     },
   ])("fails when packed CLI is missing $label", ({ missingFile }) => {
     const cliPkg = JSON.parse(fs.readFileSync(cliPkgPath, "utf-8")) as {

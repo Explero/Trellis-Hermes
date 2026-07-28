@@ -13,7 +13,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|Bash|apply_patch",
+        "matcher": "Agent|Task|spawn_agent|Edit|Write|MultiEdit|Bash|exec_command|apply_patch|Read|Glob|Grep|read_file|list_files|search_files",
         "hooks": [
           {
             "type": "command",
@@ -41,6 +41,30 @@
             "type": "command",
             "command": "{{PYTHON_CMD}} -X utf8 .codex/hooks/hermes-runtime-guard.py",
             "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "default|hermes-planner|hermes-researcher|hermes-coder|hermes-runner|hermes-reviewer|trellis-implement|trellis-check|trellis-research",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} -X utf8 .codex/hooks/hermes-runtime-guard.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent|Task|spawn_agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} -X utf8 .codex/hooks/hermes-runtime-guard.py",
+            "timeout": 30
           }
         ]
       }

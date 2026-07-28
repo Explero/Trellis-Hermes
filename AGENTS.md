@@ -16,6 +16,16 @@ If you're using Codex or another agent-capable tool, additional project-scoped h
 - `.agents/skills/` — reusable Trellis skills
 - `.codex/agents/` — optional custom subagents
 
+## Fix And Release Integrity
+
+- Do not call a defect resolved only because its focused tests pass. A completed fix requires root-cause coverage, boundary and negative tests, the authoritative host/platform contract when integration behavior is involved, and a clean installed-project smoke test when packaging or updates are affected.
+- Before changing hooks, permissions, task state, closure, platform adapters, or update behavior, inspect the full interaction surface: runtime behavior, state and audit records, compatibility and migration, packaged templates, documentation, and real host behavior.
+- Finish implementation and deterministic preflight before requesting one independent release review. A high-severity finding blocks release; after correction, run a targeted confirmation of the changed risk. Tests passed, review passed, and release ready are separate claims.
+- Public user journeys must use only documented commands and values returned by those commands. Tests must not calculate hidden launch inputs with internal helpers or give fixtures more runtime knowledge than a user.
+- Verify internal logic, installed-project behavior, real host contracts, and release readiness as separate layers. Packaging or update changes require a built or packed artifact smoke test.
+- User customization is not template lag. Use the stored template baseline receipt to decide whether a skipped compatibility file is actually behind the current release.
+- Freeze affected public invariants before implementation. Run one independent release review after deterministic verification, then only a targeted confirmation for blocking findings and their changed surface.
+
 Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `trellis update`.
 
 <!-- TRELLIS:END -->

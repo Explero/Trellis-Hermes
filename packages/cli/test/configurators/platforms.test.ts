@@ -1023,13 +1023,15 @@ describe("configurePlatform", () => {
         "UserPromptSubmit",
         "PreToolUse",
         "Stop",
+        "SubagentStart",
         "SubagentStop",
+        "PostToolUse",
       ]),
     );
-    expect(config.hooks.PreToolUse[0]?.matcher).toBe(
-      "Edit|Write|MultiEdit|Bash|apply_patch",
-    );
-    for (const event of ["PreToolUse", "Stop", "SubagentStop"]) {
+    expect(config.hooks.PreToolUse[0]?.matcher).toContain("spawn_agent");
+    expect(config.hooks.PreToolUse[0]?.matcher).toContain("exec_command");
+    expect(config.hooks.PreToolUse[0]?.matcher).toContain("Read");
+    for (const event of ["PreToolUse", "Stop", "SubagentStart", "SubagentStop", "PostToolUse"]) {
       expect(JSON.stringify(config.hooks[event])).toContain(
         "hermes-runtime-guard.py",
       );

@@ -79,6 +79,61 @@ import {
 import { replacePythonCommandLiterals } from "../configurators/shared.js";
 import { pruneOrphanManifestKeys } from "../utils/manifest-prune.js";
 
+interface HermesCompatibilityEntry {
+  path: string;
+  template: string;
+}
+
+interface HermesCompatibilityManifest {
+  schema: string;
+  groups: Record<string, HermesCompatibilityEntry[]>;
+}
+
+function loadHermesRuntimeCompatibilityManifest(): HermesCompatibilityManifest {
+  const manifestPath = new URL(
+    "../templates/hermes-runtime-compatibility.json",
+    import.meta.url,
+  );
+  return JSON.parse(
+    fs.readFileSync(manifestPath, "utf-8"),
+  ) as HermesCompatibilityManifest;
+}
+
+const HERMES_RUNTIME_COMPATIBILITY_FILES = new Set(
+  Object.values(loadHermesRuntimeCompatibilityManifest().groups)
+    .flat()
+    .map((entry) => entry.path),
+);
+
+function isHermesRuntimeCompatibilityFile(relativePath: string): boolean {
+  return HERMES_RUNTIME_COMPATIBILITY_FILES.has(relativePath);
+}
+
+function pathMatchesUpdateSkip(
+  relativePath: string,
+  skipPaths: string[],
+): boolean {
+  return skipPaths.some(
+    (skip) =>
+      relativePath === skip ||
+      relativePath.startsWith(skip.endsWith("/") ? skip : `${skip}/`),
+  );
+}
+
+function compatibilityBaselineContent(
+  relativePath: string,
+  renderedContent: string,
+): string {
+  if (relativePath !== CLAUDE_SETTINGS_PATH) {
+    return renderedContent;
+  }
+  const releaseSettings =
+    collectPlatformTemplates("claude-code")?.get(CLAUDE_SETTINGS_PATH);
+  return releaseSettings
+    ? replacePythonCommandLiterals(releaseSettings)
+    : renderedContent;
+}
+
 export interface UpdateOptions {
   dryRun?: boolean;
   force?: boolean;
@@ -1976,6 +2031,44 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   // Load update.skip paths (used for both safe-file-delete and template collection)
   const skipPaths = loadUpdateSkipPaths(cwd);
+  const skippedHermesRuntimeFiles: string[] = [];
+  if (!breakingBypass && skipPaths.length > 0) {
+    const unfilteredTemplates = collectTemplateFiles(
+      cwd,
+      codexUpgradeNeeded ? new Set<AITool>(["codex"]) : undefined,
+      true,
+      addResearchBaselines,
+    );
+    for (const [relativePath, expectedContent] of unfilteredTemplates) {
+      if (
+        !isHermesRuntimeCompatibilityFile(relativePath) ||
+        !pathMatchesUpdateSkip(relativePath, skipPaths)
+      ) {
+        continue;
+      }
+      const installedPath = path.join(cwd, relativePath);
+      const installedContent = fs.existsSync(installedPath)
+        ? fs.readFileSync(installedPath, "utf-8")
+        : null;
+      const storedBaselineHash = hashes[toPosix(relativePath)];
+      const currentTemplateHash = computeHash(
+        compatibilityBaselineContent(relativePath, expectedContent),
+      );
+      const compatibilityIsUnknown =
+        storedBaselineHash === undefined &&
+        installedContent !== expectedContent;
+      const baselineNeedsUpdate =
+        storedBaselineHash !== undefined &&
+        storedBaselineHash !== currentTemplateHash;
+      if (
+        installedContent === null ||
+        compatibilityIsUnknown ||
+        baselineNeedsUpdate
+      ) {
+        skippedHermesRuntimeFiles.push(relativePath);
+      }
+    }
+  }
 
   // Collect safe-file-delete items from ALL manifests (hash match is the safety net)
   // This runs regardless of version — unknown version still gets safe cleanup
@@ -2364,6 +2457,9 @@ export async function update(options: UpdateOptions): Promise<void> {
   let updated = 0;
   let skipped = 0;
   let createdNew = 0;
+  const unresolvedHermesRuntimeFiles: string[] = [
+    ...new Set(skippedHermesRuntimeFiles),
+  ];
 
   // Add new files
   if (changes.newFiles.length > 0) {
@@ -2429,9 +2525,15 @@ export async function update(options: UpdateOptions): Promise<void> {
         fs.writeFileSync(newPath, file.newContent);
         console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
         createdNew++;
+        if (isHermesRuntimeCompatibilityFile(file.relativePath)) {
+          unresolvedHermesRuntimeFiles.push(file.relativePath);
+        }
       } else {
         console.log(chalk.gray(`  ○ Skipped: ${file.relativePath}`));
         skipped++;
+        if (isHermesRuntimeCompatibilityFile(file.relativePath)) {
+          unresolvedHermesRuntimeFiles.push(file.relativePath);
+        }
       }
     }
   }
@@ -2455,8 +2557,11 @@ export async function update(options: UpdateOptions): Promise<void> {
     }
   }
 
-  // Update version file
-  updateVersionFile(cwd);
+  // A partially resolved Codex runtime group must not look like a complete
+  // template update. Re-running update remains possible after manual merge.
+  if (unresolvedHermesRuntimeFiles.length === 0) {
+    updateVersionFile(cwd);
+  }
 
   // Update template hashes for new, auto-updated, and overwritten files
   const filesToHash = new Map<string, string>(missingAgentsMdHash);
@@ -2509,11 +2614,57 @@ export async function update(options: UpdateOptions): Promise<void> {
   }
 
   const actionWord = isDowngrade ? "Downgrade" : "Update";
-  console.log(
-    chalk.green(
-      `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
-    ),
-  );
+  if (unresolvedHermesRuntimeFiles.length > 0) {
+    console.log(
+      chalk.yellow(
+        `\n${actionWord} incomplete: Hermes platform hooks and runtime are from incompatible template versions.`,
+      ),
+    );
+    console.log(
+      chalk.yellow(
+        "Merge or overwrite the listed compatibility files, then restart the affected agent host and review its updated hooks.",
+      ),
+    );
+    for (const file of [...new Set(unresolvedHermesRuntimeFiles)].sort()) {
+      console.log(chalk.yellow(`  - ${file}`));
+    }
+    const configuredPlatforms = getConfiguredPlatforms(cwd);
+    if (
+      configuredPlatforms.has("codex") ||
+      unresolvedHermesRuntimeFiles.some((file) => file.startsWith(".codex/"))
+    ) {
+      console.log(
+        chalk.yellow(
+          "After merging, restart Codex and run /hooks to review the updated hooks.",
+        ),
+      );
+    }
+    if (
+      configuredPlatforms.has("claude-code") ||
+      unresolvedHermesRuntimeFiles.some((file) => file.startsWith(".claude/"))
+    ) {
+      console.log(
+        chalk.yellow("Restart Claude Code so the updated hooks are loaded."),
+      );
+    }
+  } else {
+    console.log(
+      chalk.green(
+        `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
+      ),
+    );
+  }
+
+  if (
+    filesToHash.has(".codex/hooks.json") &&
+    unresolvedHermesRuntimeFiles.length === 0
+  ) {
+    console.log(
+      chalk.yellow(
+        "\nCodex hook registration changed. Restart Codex, then run /hooks to review and approve the updated hooks.",
+      ),
+    );
+  }
 
   if (createdNew > 0) {
     console.log(

@@ -34,6 +34,7 @@ from .roles import RoleProfileError, normalize_role_profile
 
 DISPATCH_SCHEMA = "hermes-dispatch/v1"
 RESULT_SCHEMA = "hermes-result/v1"
+RUNTIME_BINDING_CONTRACT_VERSION = "hermes-runtime-binding/v2"
 MAX_REFS = 3
 MAX_DISPATCH_BODY_CHARS = 2000
 MAX_CONCLUSION_CHARS = 1200
@@ -43,6 +44,73 @@ MAX_INVALID_RESULTS = 2
 EXECUTION_ROLES = {"coder", "runner"}
 TASK_LEVEL_ROLES = {"planner", "researcher", "reviewer"}
 INDEPENDENT_REVIEWER_PROFILES = {"closure", "safety"}
+TERMINAL_DISPATCH_STATUSES = {
+    "confirmed",
+    "failed",
+    "blocked",
+    "superseded",
+    "stale",
+}
+DISPATCH_STATUSES = {
+    "created",
+    "validated",
+    "running",
+    "result_returned",
+    "rewrite_required",
+    *TERMINAL_DISPATCH_STATUSES,
+}
+DISPATCH_TRANSITIONS: dict[str, dict[str | None, str]] = {
+    "validate": {None: "validated", "created": "validated"},
+    "start": {"validated": "running"},
+    "result_success": {
+        "validated": "confirmed",
+        "running": "confirmed",
+        "result_returned": "confirmed",
+        "rewrite_required": "confirmed",
+    },
+    "result_failure": {
+        "validated": "failed",
+        "running": "failed",
+        "result_returned": "failed",
+        "rewrite_required": "failed",
+    },
+    "result_blocked": {
+        "validated": "blocked",
+        "running": "blocked",
+        "result_returned": "blocked",
+        "rewrite_required": "blocked",
+    },
+    "result_rejected": {
+        "validated": "rewrite_required",
+        "running": "rewrite_required",
+        "result_returned": "rewrite_required",
+        "rewrite_required": "rewrite_required",
+    },
+    "result_rejected_final": {
+        "validated": "blocked",
+        "running": "blocked",
+        "result_returned": "blocked",
+        "rewrite_required": "blocked",
+    },
+    "mark_stale": {
+        "created": "stale",
+        "validated": "stale",
+        "running": "stale",
+        "result_returned": "stale",
+        "rewrite_required": "stale",
+    },
+    "supersede": {
+        "created": "superseded",
+        "validated": "superseded",
+        "running": "superseded",
+        "result_returned": "superseded",
+        "rewrite_required": "superseded",
+        "failed": "superseded",
+        "blocked": "superseded",
+        "stale": "superseded",
+        "superseded": "superseded",
+    },
+}
 PROJECT_CONTEXT_FILES = {
     "background": ".trellis/project/BACKGROUND.md",
     "research_plan": ".trellis/project/RESEARCH_PLAN.md",
@@ -97,6 +165,9 @@ AGENT_ROLE_ALIASES = {
     "trellis-research": "researcher",
 }
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+CODEX_AGENT_TASK_NAME_RE = re.compile(
+    r"^hermes_(planner|researcher|coder|runner|reviewer)_([a-f0-9]{16})$"
+)
 ABSOLUTE_USER_PATH_RE = re.compile(
     r"(?i)(?:^|[\s\"'])/(?:home|users)/[^/\s]+/|(?:^|[\s\"'])[A-Z]:[\\/]Users[\\/][^\\/\s]+"
 )
@@ -153,6 +224,56 @@ class DispatchError(ValueError):
         super().__init__(message)
         self.code = code
         self.details = list(details or [])
+
+
+def transition_dispatch(
+    dispatch: dict[str, Any],
+    event: str,
+    *,
+    result_status: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """Apply the only allowed dispatch-status transition."""
+    current = dispatch.get("status")
+    if current is not None and not isinstance(current, str):
+        raise DispatchError("invalid_dispatch_status", "dispatch status is invalid")
+    if current is not None and current not in DISPATCH_STATUSES:
+        raise DispatchError("invalid_dispatch_status", f"unknown dispatch status {current}")
+    transition_event = event
+    if event == "result_confirmed":
+        transition_event = {
+            "success": "result_success",
+            "failure": "result_failure",
+            "blocked": "result_blocked",
+        }.get(str(result_status or ""), "")
+        if not transition_event:
+            raise DispatchError("invalid_result_status", "result status is invalid")
+    elif event == "result_rejected" and result_status == "blocked":
+        transition_event = "result_rejected_final"
+    transitions = DISPATCH_TRANSITIONS.get(transition_event)
+    if transitions is None:
+        raise DispatchError("invalid_dispatch_transition", f"unknown dispatch event {event}")
+    target = transitions.get(current)
+    if target is None:
+        if event == "start":
+            code = "dispatch_not_launchable"
+        elif event == "supersede" and current == "confirmed":
+            code = "confirmed_dispatch"
+        elif event.startswith("result") or event == "mark_stale":
+            code = "dispatch_not_accepting_result"
+        else:
+            code = "invalid_dispatch_transition"
+        raise DispatchError(
+            code,
+            f"dispatch event {event} is not allowed from {current or 'missing'}",
+        )
+
+    dispatch["status"] = target
+    if target in TERMINAL_DISPATCH_STATUSES:
+        dispatch["finished_at"] = dispatch.get("finished_at") or now_utc()
+        if reason:
+            dispatch["terminal_reason"] = reason
+    return target
 
 
 def dispatch_dir(task_dir: Path) -> Path:
@@ -353,12 +474,12 @@ def create_dispatch(
         "human_gate": str(spec.get("human_gate") or "external human/root approval only"),
         "blind_review": blind_review,
         "platform": platform,
-        "status": "validated",
         "invalid_result_attempts": 0,
         "created_at": created_at,
         "created_by": str(spec.get("created_by") or task.get("assignee") or task.get("creator") or "unknown"),
         "validated_at": created_at,
     }
+    transition_dispatch(dispatch, "validate")
     _validate_dispatch_payload(dispatch)
     body = build_canonical_prompt(dispatch)
     dispatch["body"] = body
@@ -396,8 +517,190 @@ def load_dispatch(task_dir: Path, job_id: str) -> dict[str, Any]:
 def role_for_agent_type(agent_type: str | None) -> str | None:
     if not isinstance(agent_type, str):
         return None
+    task_name = parse_canonical_agent_task_name(agent_type)
+    if task_name is not None:
+        return task_name[0]
     normalized = agent_type.rsplit(":", 1)[-1].strip().casefold().replace("_", "-")
     return AGENT_ROLE_ALIASES.get(normalized)
+
+
+def canonical_agent_task_name(dispatch: dict[str, Any]) -> str:
+    """Return a stable Codex task name using only host-supported characters."""
+    role = str(dispatch.get("role") or "")
+    job_id = str(dispatch.get("job_id") or "")
+    if role not in {"planner", "researcher", "coder", "runner", "reviewer"}:
+        raise DispatchError("role_mismatch", "dispatch role cannot be represented as an agent task name")
+    _validate_job_id(job_id)
+    token = hashlib.sha256(f"{role}\0{job_id}".encode("utf-8")).hexdigest()[:16]
+    return f"hermes_{role}_{token}"
+
+
+def parse_canonical_agent_task_name(value: str | None) -> tuple[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    match = CODEX_AGENT_TASK_NAME_RE.fullmatch(value.strip())
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
+
+
+def load_dispatch_for_agent_task_name(task_dir: Path, task_name: str) -> dict[str, Any]:
+    """Resolve the opaque Codex task name through its persisted dispatch mapping."""
+    if parse_canonical_agent_task_name(task_name) is None:
+        raise DispatchError("agent_binding_missing", "Codex task name is not canonical")
+    matches: list[dict[str, Any]] = []
+    for path in dispatch_dir(task_dir).glob("*.dispatch.json"):
+        value = read_json(path)
+        if not isinstance(value, dict):
+            continue
+        mapped_name = value.get("agent_task_name") or canonical_agent_task_name(value)
+        if mapped_name == task_name:
+            matches.append(value)
+    if len(matches) != 1:
+        raise DispatchError("agent_binding_ambiguous", "Codex task name does not map to exactly one dispatch")
+    return matches[0]
+
+
+def canonical_codex_spawn_input(dispatch: dict[str, Any]) -> dict[str, str]:
+    """Build the exact Codex 0.145 spawn_agent input surface."""
+    return {
+        "task_name": canonical_agent_task_name(dispatch),
+        "message": build_canonical_prompt(dispatch),
+        "fork_turns": "none",
+    }
+
+
+def bind_runtime_agent(
+    task_dir: Path,
+    task: dict[str, Any],
+    repo_root: Path,
+    *,
+    agent_type: str | None,
+    agent_id: str,
+    host_session_id: str | None,
+    child_session_id: str | None,
+    platform: str | None = None,
+    job_id: str | None = None,
+    agent_task_name: str | None = None,
+    tool_call_id: str | None = None,
+) -> dict[str, Any]:
+    role = role_for_agent_type(agent_type) if agent_type else None
+    task_name_identity = parse_canonical_agent_task_name(agent_task_name)
+    if task_name_identity is not None:
+        task_name_role, _ = task_name_identity
+        if role is not None and role != task_name_role:
+            raise DispatchError("agent_binding_mismatch", "agent role does not match its task name")
+        role = task_name_role
+    if not agent_id:
+        raise DispatchError("non_hermes_agent", "agent is not a Hermes dispatch target")
+    codex_default_agent = (
+        platform == "codex"
+        and isinstance(agent_type, str)
+        and agent_type.strip().casefold() == "default"
+    )
+    if agent_type and role is None and not codex_default_agent:
+        raise DispatchError("non_hermes_agent", "agent is not a Hermes dispatch target")
+    if not child_session_id:
+        raise DispatchError("agent_binding_missing", "agent launch is missing its child session")
+    normalized_tool_call_id = _normalize_optional_text(tool_call_id)
+    with task_state_lock(task_dir):
+        current_task = read_json(task_dir / "task.json")
+        if not isinstance(current_task, dict):
+            raise DispatchError("agent_binding_missing", "task state is unavailable during agent binding")
+        matches: list[dict[str, Any]] = []
+        for path in dispatch_dir(task_dir).glob("*.dispatch.json"):
+            value = read_json(path)
+            if not isinstance(value, dict):
+                continue
+            if job_id and value.get("job_id") != job_id:
+                continue
+            if task_name_identity is not None and value.get("agent_task_name") != agent_task_name:
+                continue
+            if value.get("agent_id") == agent_id:
+                if value.get("status") != "running":
+                    continue
+                matches.append(value)
+                continue
+            if value.get("status") != "running":
+                continue
+            if platform and value.get("platform") != platform:
+                continue
+            if role is not None and value.get("role") != role:
+                continue
+            if value.get("agent_id"):
+                continue
+            if (
+                not job_id
+                and platform != "codex"
+                and host_session_id is not None
+                and value.get("host_session_id") != host_session_id
+            ):
+                continue
+            matches.append(value)
+        if not matches:
+            raise DispatchError(
+                "agent_binding_missing",
+                "agent launch does not match a running dispatch reservation",
+            )
+        if len(matches) != 1:
+            raise DispatchError(
+                "agent_binding_ambiguous",
+                "agent could not be bound to exactly one running dispatch",
+            )
+        dispatch = matches[0]
+        validate_dispatch(task_dir, current_task, dispatch, repo_root)
+        if dispatch.get("status") in TERMINAL_DISPATCH_STATUSES:
+            raise DispatchError("dispatch_not_launchable", "terminal dispatch cannot bind an agent")
+        bound_host_session = dispatch.get("host_session_id")
+        if not isinstance(bound_host_session, str) or not bound_host_session:
+            raise DispatchError("agent_binding_missing", "dispatch reservation has no parent host session")
+        if host_session_id and bound_host_session != host_session_id:
+            raise DispatchError("agent_binding_mismatch", "agent parent host session does not match dispatch")
+        existing_child_session = dispatch.get("child_session_id")
+        if existing_child_session and existing_child_session != child_session_id:
+            raise DispatchError("agent_binding_mismatch", "agent child session does not match dispatch")
+        existing_agent_id = dispatch.get("agent_id")
+        existing_binding_call_id = _normalize_optional_text(dispatch.get("binding_tool_call_id"))
+        if existing_agent_id:
+            if existing_agent_id != agent_id:
+                raise DispatchError("dispatch_already_bound", "dispatch is already bound to another agent")
+            if existing_binding_call_id:
+                if normalized_tool_call_id != existing_binding_call_id:
+                    raise DispatchError(
+                        "dispatch_already_bound",
+                        "agent binding retry does not match the original tool call",
+                    )
+            elif dispatch.get("binding_without_tool_call_id") is True:
+                raise DispatchError(
+                    "dispatch_already_bound",
+                    "agent binding without a tool call id cannot be retried",
+                )
+            else:
+                raise DispatchError("dispatch_already_bound", "dispatch binding has no retry identity")
+            return dispatch
+        if dispatch.get("agent_bound_at") or int(dispatch.get("binding_count") or 0) > 0:
+            raise DispatchError("dispatch_already_bound", "dispatch has already recorded an agent binding")
+        dispatch["agent_id"] = agent_id
+        if agent_type:
+            dispatch["agent_type"] = agent_type
+        if task_name_identity is not None and agent_task_name:
+            dispatch["agent_task_name"] = agent_task_name
+        dispatch["host_session_id"] = bound_host_session
+        dispatch["child_session_id"] = child_session_id
+        dispatch["bound_plan_revision"] = _dispatch_plan_revision(dispatch)
+        dispatch["bound_state_revision"] = _state_revision(current_task)
+        dispatch["binding_tool_call_id"] = normalized_tool_call_id
+        dispatch["binding_without_tool_call_id"] = normalized_tool_call_id is None
+        dispatch["binding_count"] = 1
+        dispatch["agent_bound_at"] = now_utc()
+        _write_task_runtime_json(
+            task_dir,
+            dispatch_path(task_dir, str(dispatch["job_id"])),
+            dispatch,
+        )
+        task.clear()
+        task.update(current_task)
+    return dispatch
 
 
 def bind_claude_agent(
@@ -409,40 +712,17 @@ def bind_claude_agent(
     agent_id: str,
     session_id: str | None,
 ) -> dict[str, Any]:
-    role = role_for_agent_type(agent_type)
-    if role is None or not agent_id:
-        raise DispatchError("non_hermes_agent", "agent is not a Hermes dispatch target")
-    matches: list[dict[str, Any]] = []
-    for path in dispatch_dir(task_dir).glob("*.dispatch.json"):
-        value = read_json(path)
-        if not isinstance(value, dict):
-            continue
-        if value.get("agent_id") == agent_id:
-            matches.append(value)
-            continue
-        if value.get("status") != "running" or value.get("platform") != "claude":
-            continue
-        if value.get("role") != role or value.get("agent_id"):
-            continue
-        if session_id and value.get("host_session_id") != session_id:
-            continue
-        matches.append(value)
-    if len(matches) != 1:
-        raise DispatchError(
-            "agent_binding_ambiguous",
-            "Claude agent could not be bound to exactly one running dispatch",
-        )
-    dispatch = matches[0]
-    validate_dispatch(task_dir, task, dispatch, repo_root)
-    dispatch["agent_id"] = agent_id
-    dispatch["agent_type"] = agent_type
-    dispatch["agent_bound_at"] = now_utc()
-    _write_task_runtime_json(
+    """Compatibility wrapper for older hook imports."""
+    return bind_runtime_agent(
         task_dir,
-        dispatch_path(task_dir, str(dispatch["job_id"])),
-        dispatch,
+        task,
+        repo_root,
+        agent_type=agent_type,
+        agent_id=agent_id,
+        host_session_id=session_id,
+        child_session_id=session_id,
+        platform="claude",
     )
-    return dispatch
 
 
 def load_dispatch_for_agent(task_dir: Path, agent_id: str) -> dict[str, Any]:
@@ -461,16 +741,51 @@ def validate_agent_binding(
     *,
     agent_id: str | None,
     agent_type: str | None,
-    session_id: str | None,
+    child_session_id: str | None,
+    task: dict[str, Any] | None = None,
 ) -> None:
     if not agent_id or dispatch.get("agent_id") != agent_id:
         raise DispatchError("agent_binding_mismatch", "agent_id does not match dispatch")
-    role = role_for_agent_type(agent_type)
-    if role is None or role != dispatch.get("role"):
-        raise DispatchError("agent_binding_mismatch", "agent role does not match dispatch")
-    bound_session = dispatch.get("host_session_id")
-    if bound_session and session_id and bound_session != session_id:
-        raise DispatchError("agent_binding_mismatch", "agent session does not match dispatch")
+    if agent_type:
+        task_name = parse_canonical_agent_task_name(agent_type)
+        if task_name is not None and agent_type != dispatch.get("agent_task_name"):
+            raise DispatchError("agent_binding_mismatch", "agent task name does not match dispatch")
+        if dispatch.get("platform") == "codex" and agent_type.casefold() == str(
+            dispatch.get("codex_agent_type") or "default"
+        ).casefold():
+            pass
+        else:
+            role = role_for_agent_type(agent_type)
+            if role is None or role != dispatch.get("role"):
+                raise DispatchError("agent_binding_mismatch", "agent role does not match dispatch")
+    bound_session = dispatch.get("child_session_id")
+    if not bound_session:
+        raise DispatchError("agent_binding_missing", "agent child session is not bound yet")
+    if not child_session_id or bound_session != child_session_id:
+        raise DispatchError("agent_binding_mismatch", "agent child session does not match dispatch")
+    bound_plan_revision = dispatch.get("bound_plan_revision")
+    if bound_plan_revision is not None and bound_plan_revision != _dispatch_plan_revision(dispatch):
+        raise DispatchError("agent_binding_mismatch", "agent plan revision does not match dispatch")
+    if task is not None and _dispatch_plan_revision(dispatch) != _plan_revision(task):
+        raise DispatchError("stale_dispatch", "agent dispatch does not match the current approved plan")
+
+
+def validate_parent_agent_binding(
+    dispatch: dict[str, Any],
+    *,
+    agent_id: str | None,
+    agent_type: str | None,
+    host_session_id: str | None,
+) -> None:
+    """Validate a parent-side completion event without conflating session ids."""
+    if not agent_id or dispatch.get("agent_id") != agent_id:
+        raise DispatchError("agent_binding_mismatch", "agent_id does not match dispatch")
+    if not host_session_id or dispatch.get("host_session_id") != host_session_id:
+        raise DispatchError("agent_binding_mismatch", "agent parent host session does not match dispatch")
+    if agent_type:
+        role = role_for_agent_type(agent_type)
+        if role is None or role != dispatch.get("role"):
+            raise DispatchError("agent_binding_mismatch", "agent role does not match dispatch")
 
 
 def validate_dispatch(
@@ -652,16 +967,16 @@ def prepare_dispatch_for_agent(
     platform: str,
     role: str | None = None,
     hook_active: bool = True,
-    session_id: str | None = None,
+    host_session_id: str | None = None,
+    tool_call_id: str | None = None,
 ) -> dict[str, Any]:
-    dispatch = load_dispatch(task_dir, job_id)
-    validate_dispatch(task_dir, task, dispatch, repo_root)
-    if platform in closure_constraints(task)["excluded_platforms"]:
-        raise DispatchError("excluded_platform", f"{platform} is excluded by task constraints")
-    if role and dispatch.get("role") != role:
-        raise DispatchError("role_mismatch", "Agent role does not match validated dispatch")
-    mode = str(task.get("closure_mode") or "lean")
-    task_id = str(task.get("id") or task_dir.name)
+    if hook_active and not host_session_id:
+        raise DispatchError("agent_binding_missing", "agent launch is missing its host session")
+    current = read_json(task_dir / "task.json")
+    if not isinstance(current, dict):
+        raise DispatchError("missing_task", "task state is unavailable")
+    mode = str(current.get("closure_mode") or "lean")
+    task_id = str(current.get("id") or task_dir.name)
     if hook_active:
         record_firewall_heartbeat(
             repo_root,
@@ -669,7 +984,7 @@ def prepare_dispatch_for_agent(
             "hooks",
             task_id=task_id,
             job_id=job_id,
-            session_id=session_id,
+            session_id=host_session_id,
         )
     gate_errors, _ = closure_mode_gate(
         repo_root,
@@ -678,37 +993,117 @@ def prepare_dispatch_for_agent(
         mechanism="hooks" if hook_active else None,
         task_id=task_id,
         job_id=job_id,
-        session_id=session_id if hook_active else None,
+        session_id=host_session_id if hook_active else None,
     )
     if gate_errors:
         raise DispatchError("firewall_unavailable", gate_errors[0], gate_errors)
-    if platform == "claude" and hook_active:
-        for active_path in dispatch_dir(task_dir).glob("*.dispatch.json"):
-            active = read_json(active_path)
-            if not isinstance(active, dict) or active.get("job_id") == job_id:
-                continue
-            if (
-                active.get("status") == "running"
-                and active.get("platform") == "claude"
-                and active.get("role") == dispatch.get("role")
-                and active.get("host_session_id") == session_id
-                and not active.get("agent_id")
-            ):
+    normalized_tool_call_id = _normalize_optional_text(tool_call_id)
+    with task_state_lock(task_dir):
+        current = read_json(task_dir / "task.json")
+        if not isinstance(current, dict):
+            raise DispatchError("missing_task", "task state is unavailable")
+        dispatch = load_dispatch(task_dir, job_id)
+        validate_dispatch(task_dir, current, dispatch, repo_root)
+        launch_status = str(dispatch.get("status") or "")
+        if launch_status not in {"validated", "running"}:
+            raise DispatchError(
+                "dispatch_not_launchable",
+                f"dispatch status {launch_status or 'unknown'} cannot be launched",
+            )
+        if launch_status == "running":
+            if dispatch.get("agent_id"):
                 raise DispatchError(
-                    "agent_binding_ambiguous",
-                    "another unbound Claude dispatch for this role is already running",
+                    "dispatch_already_bound",
+                    "running dispatch is already bound to an agent",
                 )
-    dispatch["status"] = "running"
-    dispatch["platform"] = platform
-    dispatch["host_session_id"] = session_id
-    dispatch["started_at"] = now_utc()
-    _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
-    _append_dispatch_audit(task_dir, dispatch, "dispatch_started", "allowed", {
-        **_dispatch_body_metrics(dispatch, str(dispatch.get("body") or "")),
-        "ref_count": len(dispatch.get("refs") or []),
-        "explicit_ref_count": len(dispatch.get("explicit_refs") or []),
-        "automatic_ref_count": len(dispatch.get("automatic_refs") or []),
-    })
+            existing_platform = dispatch.get("platform")
+            if existing_platform and existing_platform != platform:
+                raise DispatchError(
+                    "dispatch_platform_mismatch",
+                    "running dispatch is reserved for another platform",
+                )
+            existing_host_session = dispatch.get("host_session_id")
+            if not hook_active:
+                raise DispatchError(
+                    "dispatch_already_running",
+                    "dispatch is already reserved for agent launch",
+                )
+            if existing_host_session and existing_host_session != host_session_id:
+                raise DispatchError(
+                    "agent_binding_mismatch",
+                    "running dispatch is reserved for another host session",
+                )
+            if existing_host_session:
+                existing_tool_call_id = _normalize_optional_text(
+                    dispatch.get("launch_tool_call_id"),
+                )
+                if (
+                    existing_tool_call_id
+                    and normalized_tool_call_id == existing_tool_call_id
+                ):
+                    task.clear()
+                    task.update(current)
+                    return dispatch
+                if dispatch.get("launch_without_tool_call_id") is True:
+                    raise DispatchError(
+                        "dispatch_already_running",
+                        "dispatch launch without a tool call id cannot be retried",
+                    )
+                raise DispatchError(
+                    "dispatch_already_running",
+                    "dispatch launch retry does not match the original tool call",
+                )
+            if dispatch.get("started_via") != "cli" or dispatch.get("host_attached_at"):
+                raise DispatchError(
+                    "dispatch_already_running",
+                    "running dispatch cannot attach another host session",
+                )
+        if platform in closure_constraints(current)["excluded_platforms"]:
+            raise DispatchError("excluded_platform", f"{platform} is excluded by task constraints")
+        if role and dispatch.get("role") != role:
+            raise DispatchError("role_mismatch", "Agent role does not match validated dispatch")
+        if platform == "codex":
+            for candidate_path in dispatch_dir(task_dir).glob("*.dispatch.json"):
+                candidate = read_json(candidate_path)
+                if not isinstance(candidate, dict) or candidate.get("job_id") == job_id:
+                    continue
+                if (
+                    candidate.get("platform") == "codex"
+                    and candidate.get("status") == "running"
+                    and not candidate.get("agent_id")
+                    and candidate.get("codex_agent_type", "default") == "default"
+                ):
+                    raise DispatchError(
+                        "agent_binding_ambiguous",
+                        "another unbound Codex default-agent reservation is already running",
+                    )
+        if launch_status == "validated":
+            transition_dispatch(dispatch, "start")
+            dispatch["started_via"] = "hook" if hook_active else "cli"
+            dispatch["launch_count"] = 1
+            dispatch["started_at"] = now_utc()
+        else:
+            dispatch["host_attached_at"] = now_utc()
+        dispatch["platform"] = platform
+        dispatch["host_session_id"] = host_session_id
+        dispatch["launch_tool_call_id"] = normalized_tool_call_id
+        dispatch["launch_without_tool_call_id"] = normalized_tool_call_id is None
+        if platform == "codex":
+            dispatch["agent_task_name"] = canonical_agent_task_name(dispatch)
+            dispatch["codex_agent_type"] = "default"
+            dispatch["runtime_binding_contract"] = RUNTIME_BINDING_CONTRACT_VERSION
+        dispatch["launch_plan_revision"] = _dispatch_plan_revision(dispatch)
+        dispatch["launch_state_revision"] = _state_revision(current)
+        _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
+        _append_dispatch_audit(task_dir, dispatch, "dispatch_started" if launch_status == "validated" else "dispatch_host_attached", "allowed", {
+            **_dispatch_body_metrics(dispatch, str(dispatch.get("body") or "")),
+            "ref_count": len(dispatch.get("refs") or []),
+            "explicit_ref_count": len(dispatch.get("explicit_refs") or []),
+            "automatic_ref_count": len(dispatch.get("automatic_refs") or []),
+            "tool_call_id_present": normalized_tool_call_id is not None,
+        })
+        task.clear()
+        task.update(current)
     return dispatch
 
 
@@ -742,6 +1137,13 @@ def build_canonical_prompt(dispatch: dict[str, Any]) -> str:
         "For targeted verification, run only the current work package's directed check and record basic evidence; do not claim completion from chat.",
         "Do not include logs, diffs, search history, tool traces, secrets, or absolute user paths.",
         "Return exactly one JSON object with: schema, job_id, task_revision, role, profile, parent_job_id when present, status(success|failure|blocked), conclusion, evidence_refs, artifact_refs, changed_files, verification, risks, uncertainties, next_action.",
+        (
+            f"Use schema=\"{RESULT_SCHEMA}\", job_id=\"{dispatch.get('job_id')}\", "
+            f"task_revision={dispatch.get('task_revision')}, role=\"{dispatch.get('role')}\", "
+            f"profile=\"{dispatch.get('profile')}\"."
+        ),
+        "verification may contain only status, run_refs, and commands; run_refs and commands are arrays of strings.",
+        "evidence_refs, artifact_refs, and verification.run_refs contain existing ledger IDs only; use [] when none are registered. Put repository-relative file paths only in changed_files.",
         f"conclusion must be <= {MAX_CONCLUSION_CHARS} characters; uncertainties is required.",
     ]
     if dispatch.get("blind_review"):
@@ -774,6 +1176,7 @@ def accept_result_text(
     repo_root: Path,
     job_id: str,
     raw_text: str,
+    result_call_id: str | None = None,
 ) -> dict[str, Any]:
     dispatch = load_dispatch(task_dir, job_id)
     _store_raw_trace(repo_root, task_dir, job_id, raw_text, "agent_result")
@@ -788,34 +1191,99 @@ def accept_result_text(
                 raise DispatchError("state_confirmation_failed", "cannot reload result state")
             dispatch = current_dispatch
             stored = load_sanitized_result(task_dir, job_id)
-            try:
-                result = validate_result_envelope(
-                    task_dir,
-                    current,
-                    dispatch,
-                    raw_text,
-                    repo_root,
+            normalized_result_call_id = _normalize_optional_text(result_call_id)
+            stored_result_call_id = _normalize_optional_text(
+                (stored or {}).get("result_call_id") or dispatch.get("result_call_id"),
+            )
+            store_result_call_id = bool(
+                stored is not None
+                and normalized_result_call_id
+                and not _normalize_optional_text(stored.get("result_call_id"))
+            )
+            if (
+                normalized_result_call_id
+                and stored_result_call_id
+                and normalized_result_call_id != stored_result_call_id
+            ):
+                raise DispatchError(
+                    "result_call_mismatch",
+                    "result retry does not match the original result call",
                 )
-            except DispatchError as exc:
-                if stored is not None:
+            current_status = str(dispatch.get("status") or "")
+            terminal_recovery = False
+            if current_status in {"confirmed", "failed"}:
+                if stored is None:
+                    raise DispatchError(
+                        "dispatch_not_accepting_result",
+                        "terminal dispatch has no registered result to retry",
+                    )
+                try:
+                    result = validate_result_envelope(
+                        task_dir,
+                        current,
+                        dispatch,
+                        raw_text,
+                        repo_root,
+                    )
+                except DispatchError as exc:
                     raise DispatchError(
                         "result_conflict",
                         "a validated result is already stored for this job",
                     ) from exc
-                invalid_result = True
-                raise
-            candidate = _sanitized_result(dispatch, result, raw_text)
-            if stored is not None and _result_identity(stored) != _result_identity(candidate):
+                candidate = _sanitized_result(dispatch, result, raw_text)
+                if _result_identity(stored) != _result_identity(candidate):
+                    raise DispatchError(
+                        "result_conflict",
+                        "a different validated result is already stored for this job",
+                    )
+                if _task_confirms_dispatch(current, dispatch):
+                    task.clear()
+                    task.update(current)
+                    return stored
+                sanitized = stored
+                terminal_recovery = True
+            if current_status in TERMINAL_DISPATCH_STATUSES:
+                if not terminal_recovery:
+                    raise DispatchError(
+                        "dispatch_not_accepting_result",
+                        f"dispatch status {current_status} cannot accept a result",
+                    )
+            if not terminal_recovery:
+                try:
+                    result = validate_result_envelope(
+                        task_dir,
+                        current,
+                        dispatch,
+                        raw_text,
+                        repo_root,
+                    )
+                except DispatchError as exc:
+                    if stored is not None:
+                        raise DispatchError(
+                            "result_conflict",
+                            "a validated result is already stored for this job",
+                        ) from exc
+                    invalid_result = True
+                    raise
+                candidate = _sanitized_result(dispatch, result, raw_text)
+                if stored is not None and _result_identity(stored) != _result_identity(candidate):
+                    raise DispatchError(
+                        "result_conflict",
+                        "a different validated result is already stored for this job",
+                    )
+                sanitized = stored or candidate
+            if sanitized is None:
                 raise DispatchError(
-                    "result_conflict",
-                    "a different validated result is already stored for this job",
+                    "state_confirmation_failed",
+                    "result validation produced no sanitized envelope",
                 )
-            sanitized = stored or candidate
+            if normalized_result_call_id:
+                sanitized["result_call_id"] = normalized_result_call_id
 
             already_confirmed = _task_confirms_dispatch(current, dispatch)
             if not already_confirmed:
                 validate_dispatch(task_dir, current, dispatch, repo_root)
-                if stored is None:
+                if stored is None or store_result_call_id:
                     _write_task_runtime_json(task_dir, result_path(task_dir, job_id), sanitized)
                 _append_worker_result(task_dir, dispatch, sanitized)
                 updated_task = deepcopy(current)
@@ -823,7 +1291,7 @@ def accept_result_text(
                 save_task(task_dir, updated_task, lock_held=True)
                 current = updated_task
             else:
-                if stored is None:
+                if stored is None or store_result_call_id:
                     _write_task_runtime_json(task_dir, result_path(task_dir, job_id), sanitized)
                 _append_worker_result(task_dir, dispatch, sanitized)
 
@@ -838,11 +1306,21 @@ def accept_result_text(
             confirmed_revision = dispatch.get("confirmed_state_revision")
             if not isinstance(confirmed_revision, int) or isinstance(confirmed_revision, bool):
                 confirmed_revision = _state_revision(current)
-            dispatch["status"] = "confirmed" if sanitized["status"] == "success" else "failed"
+            if not terminal_recovery:
+                transition_dispatch(
+                    dispatch,
+                    "result_confirmed",
+                    result_status=str(sanitized["status"]),
+                )
             dispatch["confirmed_state_revision"] = confirmed_revision
             dispatch["confirmed_revision"] = confirmed_revision
             dispatch["confirmed_at"] = dispatch.get("confirmed_at") or now_utc()
             dispatch["result_sha256"] = _result_identity(sanitized)
+            if normalized_result_call_id:
+                dispatch["result_call_id"] = normalized_result_call_id
+                dispatch["result_without_call_id"] = False
+            elif "result_without_call_id" not in dispatch:
+                dispatch["result_without_call_id"] = True
             _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
             _append_dispatch_audit(
                 task_dir,
@@ -866,7 +1344,10 @@ def accept_result_text(
 
     if error is not None:
         if error.code in {"stale_dispatch", "missing_dispatch"}:
-            _mark_dispatch_terminal(task_dir, dispatch, "stale", error.code)
+            try:
+                mark_dispatch_stale(task_dir, job_id, error.code)
+            except DispatchError:
+                pass
         elif invalid_result:
             _record_invalid_result(task_dir, task, dispatch, error)
         raise error
@@ -877,7 +1358,12 @@ def accept_result_text(
 
 def _result_identity(result: dict[str, Any]) -> str:
     """Return the semantic result hash, excluding recovery-only audit metadata."""
-    return _stable_hash(result, {"audit"})
+    return _stable_hash(result, {"audit", "result_call_id"})
+
+
+def dispatch_result_converged(task: dict[str, Any], dispatch: dict[str, Any]) -> bool:
+    """Return whether the validated result is reflected in task/package state."""
+    return _task_confirms_dispatch(task, dispatch)
 
 
 def _task_confirms_dispatch(task: dict[str, Any], dispatch: dict[str, Any]) -> bool:
@@ -1076,6 +1562,22 @@ def sanitized_summary(task_dir: Path, job_id: str) -> dict[str, Any]:
         }
     status = str(dispatch.get("status") or "unknown")
     attempts = int(dispatch.get("invalid_result_attempts") or 0)
+    state_summaries = {
+        "created": ("Dispatch is created and has not started.", "not_started", "Run the validated dispatch."),
+        "validated": ("Dispatch is validated and has not started.", "not_started", "Run the validated dispatch."),
+        "running": ("Agent is running; no result envelope has been returned.", "pending", "Wait for the bounded agent result."),
+        "result_returned": ("Result envelope was returned and is awaiting apply.", "pending_apply", "Apply the validated result."),
+        "rewrite_required": ("Result envelope was rejected by the context firewall.", "invalid", "Rewrite the result as the required JSON envelope."),
+        "blocked": ("Dispatch is blocked after invalid or exhausted result handling.", "blocked", "Resolve or supersede the blocked dispatch."),
+        "failed": ("Dispatch execution failed.", "failed", "Inspect the referenced failure record and decide whether to repair."),
+        "stale": ("Dispatch is stale because the approved plan changed.", "stale", "Create a new dispatch from the current plan."),
+        "superseded": ("Dispatch was superseded by a replacement.", "superseded", "Use the replacement dispatch."),
+    }
+    conclusion, verification_status, default_next = state_summaries.get(
+        status,
+        ("Dispatch has no accepted result envelope.", "unknown", "Inspect the dispatch state."),
+    )
+    invalid_result = status in {"rewrite_required", "blocked"} and attempts > 0
     return {
         "schema": RESULT_SCHEMA,
         "job_id": job_id,
@@ -1085,17 +1587,17 @@ def sanitized_summary(task_dir: Path, job_id: str) -> dict[str, Any]:
         "role": dispatch.get("role"),
         "profile": dispatch.get("profile"),
         "parent_job_id": dispatch.get("parent_job_id"),
-        "status": "blocked" if status == "blocked" else status,
-        "conclusion": "Result envelope was rejected by the context firewall.",
-        "uncertainties": [f"invalid_result_attempts={attempts}"],
+        "status": status,
+        "conclusion": conclusion,
+        "uncertainties": [f"invalid_result_attempts={attempts}"] if attempts else [],
         "changed_files": [],
         "evidence_refs": [],
         "artifact_refs": [],
         "run_refs": [],
-        "verification": {"status": "invalid", "run_refs": []},
-        "risks": ["invalid_result_envelope"],
-        "risk_flags": ["invalid_result_envelope"],
-        "next_action": str(dispatch.get("next_action") or "Rewrite the result as the required JSON envelope."),
+        "verification": {"status": verification_status, "run_refs": []},
+        "risks": ["invalid_result_envelope"] if invalid_result else [],
+        "risk_flags": ["invalid_result_envelope"] if invalid_result else [],
+        "next_action": str(dispatch.get("next_action") or default_next),
         "decision_requests": [],
     }
 
@@ -1131,57 +1633,67 @@ def supersede_dispatch(
     reason: str,
     replacement_job_id: str | None = None,
 ) -> dict[str, Any]:
-    dispatch = load_dispatch(task_dir, job_id)
-    if dispatch.get("status") == "confirmed":
-        raise DispatchError("confirmed_dispatch", "a confirmed dispatch cannot be superseded")
-    if dispatch.get("status") == "superseded":
-        return dispatch
-    replacement: dict[str, Any] | None = None
-    if replacement_job_id:
-        replacement = load_dispatch(task_dir, replacement_job_id)
-        validate_dispatch(task_dir, task, replacement, repo_root, before_execution=False)
-        if replacement.get("work_package") != dispatch.get("work_package"):
-            raise DispatchError("replacement_mismatch", "replacement must target the same work package")
-        if replacement.get("role") != dispatch.get("role"):
-            raise DispatchError("replacement_mismatch", "replacement must use the same role")
     if not reason.strip():
         raise DispatchError("missing_reason", "supersede requires a reason")
-    updated = deepcopy(task)
-    package_id = dispatch.get("work_package")
-    if package_id:
-        package = package_by_id(updated, str(package_id))
-        package["dispatch_blockers"] = [
-            item for item in _string_list(package.get("dispatch_blockers")) if item != job_id
-        ]
-        if package.get("status") == "blocked" and package.get("blocker") == f"dispatch {job_id} blocked":
-            restored = str(package.pop("dispatch_blocked_from_status", "running"))
-            package["status"] = restored if restored in {"running", "review"} else "running"
-            package["blocker"] = None
-    dispatch["status"] = "superseded"
-    dispatch["superseded_at"] = now_utc()
-    dispatch["supersede_reason"] = reason.strip()
-    dispatch["replacement_job_id"] = replacement_job_id
-    updated["next_action"] = (
-        f"Continue with replacement dispatch {replacement_job_id}."
-        if replacement_job_id
-        else f"Create a replacement for superseded dispatch {job_id}."
-    )
-    save_task(task_dir, updated)
-    task.clear()
-    task.update(updated)
-    if replacement is not None:
-        replacement["plan_revision"] = _plan_revision(task)
-        replacement["state_revision"] = _state_revision(task)
-        replacement["task_revision"] = _plan_revision(task)
-        replacement["hermes_revision"] = _state_revision(task)
-        replacement["body"] = build_canonical_prompt(replacement)
-        replacement["audit"] = _dispatch_audit(replacement)
-        _write_task_runtime_json(
-            task_dir,
-            dispatch_path(task_dir, str(replacement["job_id"])),
-            replacement,
+    with task_state_lock(task_dir):
+        current = read_json(task_dir / "task.json")
+        dispatch = read_json(dispatch_path(task_dir, job_id))
+        if not isinstance(current, dict) or not isinstance(dispatch, dict):
+            raise DispatchError("state_confirmation_failed", "cannot reload supersede state")
+        if dispatch.get("status") == "superseded":
+            return dispatch
+        if (
+            load_sanitized_result(task_dir, job_id) is not None
+            and not _task_confirms_dispatch(current, dispatch)
+        ):
+            raise DispatchError(
+                "result_pending_convergence",
+                "stored dispatch result must converge before supersede",
+            )
+        replacement: dict[str, Any] | None = None
+        if replacement_job_id:
+            replacement = load_dispatch(task_dir, replacement_job_id)
+            validate_dispatch(task_dir, current, replacement, repo_root, before_execution=False)
+            if replacement.get("work_package") != dispatch.get("work_package"):
+                raise DispatchError("replacement_mismatch", "replacement must target the same work package")
+            if replacement.get("role") != dispatch.get("role"):
+                raise DispatchError("replacement_mismatch", "replacement must use the same role")
+        updated = deepcopy(current)
+        package_id = dispatch.get("work_package")
+        if package_id:
+            package = package_by_id(updated, str(package_id))
+            package["dispatch_blockers"] = [
+                item for item in _string_list(package.get("dispatch_blockers")) if item != job_id
+            ]
+            if package.get("status") == "blocked" and package.get("blocker") == f"dispatch {job_id} blocked":
+                restored = str(package.pop("dispatch_blocked_from_status", "running"))
+                package["status"] = restored if restored in {"running", "review"} else "running"
+                package["blocker"] = None
+        transition_dispatch(dispatch, "supersede", reason=reason.strip())
+        dispatch["superseded_at"] = now_utc()
+        dispatch["supersede_reason"] = reason.strip()
+        dispatch["replacement_job_id"] = replacement_job_id
+        updated["next_action"] = (
+            f"Continue with replacement dispatch {replacement_job_id}."
+            if replacement_job_id
+            else f"Create a replacement for superseded dispatch {job_id}."
         )
-    _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
+        save_task(task_dir, updated, lock_held=True)
+        task.clear()
+        task.update(updated)
+        if replacement is not None:
+            replacement["plan_revision"] = _plan_revision(task)
+            replacement["state_revision"] = _state_revision(task)
+            replacement["task_revision"] = _plan_revision(task)
+            replacement["hermes_revision"] = _state_revision(task)
+            replacement["body"] = build_canonical_prompt(replacement)
+            replacement["audit"] = _dispatch_audit(replacement)
+            _write_task_runtime_json(
+                task_dir,
+                dispatch_path(task_dir, str(replacement["job_id"])),
+                replacement,
+            )
+        _write_task_runtime_json(task_dir, dispatch_path(task_dir, job_id), dispatch)
     _append_dispatch_audit(
         task_dir,
         dispatch,
@@ -1427,12 +1939,23 @@ def _record_invalid_result(
                 "reason": "result_already_confirmed",
             })
             return
+        if current_dispatch.get("status") in TERMINAL_DISPATCH_STATUSES:
+            _append_dispatch_audit(task_dir, current_dispatch, "result_rejected", "ignored", {
+                "error_code": error.code,
+                "reason": "dispatch_terminal",
+            })
+            return
         attempts = int(current_dispatch.get("invalid_result_attempts") or 0) + 1
         current_dispatch["invalid_result_attempts"] = attempts
         current_dispatch["last_result_error"] = error.code
         current_dispatch["last_result_error_at"] = now_utc()
         if attempts >= MAX_INVALID_RESULTS:
-            current_dispatch["status"] = "blocked"
+            transition_dispatch(
+                current_dispatch,
+                "result_rejected",
+                result_status="blocked",
+                reason="invalid_result_limit",
+            )
             current_dispatch["next_action"] = "Create a replacement dispatch after resolving the result-envelope failure."
             updated = deepcopy(current_task)
             package_id = current_dispatch.get("work_package")
@@ -1451,7 +1974,7 @@ def _record_invalid_result(
             task.clear()
             task.update(updated)
         else:
-            current_dispatch["status"] = "rewrite_required"
+            transition_dispatch(current_dispatch, "result_rejected")
             current_dispatch["next_action"] = "Return only the required JSON result envelope."
         dispatch.clear()
         dispatch.update(current_dispatch)
@@ -1702,20 +2225,32 @@ def _redact_sensitive_trace(text: str) -> tuple[str, bool]:
     return redacted, redacted != text
 
 
-def _mark_dispatch_terminal(
+def mark_dispatch_stale(
     task_dir: Path,
-    dispatch: dict[str, Any],
-    status: str,
+    job_id: str,
     reason: str,
-) -> None:
-    dispatch["status"] = status
-    dispatch["terminal_reason"] = reason
-    dispatch["finished_at"] = now_utc()
-    _write_task_runtime_json(
-        task_dir,
-        dispatch_path(task_dir, str(dispatch["job_id"])),
-        dispatch,
-    )
+) -> dict[str, Any]:
+    """Terminally retire an out-of-date dispatch without touching task work."""
+    with task_state_lock(task_dir):
+        dispatch = read_json(dispatch_path(task_dir, job_id))
+        if not isinstance(dispatch, dict):
+            raise DispatchError("missing_dispatch", f"missing dispatch for {job_id}")
+        if dispatch.get("status") in TERMINAL_DISPATCH_STATUSES:
+            return dispatch
+        transition_dispatch(dispatch, "mark_stale", reason=reason)
+        _write_task_runtime_json(
+            task_dir,
+            dispatch_path(task_dir, str(dispatch["job_id"])),
+            dispatch,
+        )
+        _append_dispatch_audit(
+            task_dir,
+            dispatch,
+            "dispatch_stale",
+            "recorded",
+            {"reason": reason},
+        )
+    return dispatch
 
 
 def _is_handoff_writer(

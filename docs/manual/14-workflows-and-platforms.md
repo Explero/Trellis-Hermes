@@ -73,7 +73,7 @@ trust_level = "trusted"
 
 `v0.7.1-beta.3`（当前测试版）的 closure 任务仍可在各平台读取 `Task Capsule`（紧凑任务上下文），但可执行的 `Agent Context Firewall`（代理上下文防火墙）只正式支持 `Claude Code`（Claude 代码工具）和 `Codex`（代码代理平台）。其他平台保留原有 Trellis 上下文和代理行为，不宣称具备派发替换、结构化返回或状态确认门禁。
 
-五个正式 `Hermes`（科研工作流）角色模板目前只为 `Claude Code`（Claude 代码工具）和 `Codex`（代码代理平台）提供。`Claude Code`（Claude 代码工具）可使用已批准的 `PreToolUse / SubagentStop / PostToolUse`（工具前、子代理结束、工具后）钩子完成派发替换和结果净化；`Codex`（代码代理平台）使用相同的紧凑派发与结果契约，并通过项目钩子限制主代理写入、直接执行和提前结束。Codex 的子代理输入仍依赖协议，不宣称完全硬隔离。
+五个正式 `Hermes`（科研工作流）角色模板目前只为 `Claude Code`（Claude 代码工具）和 `Codex`（代码代理平台）提供。`Claude Code 2.1.121+`（Claude 代码工具 2.1.121 及以上版本）可使用已批准的 `PreToolUse / SubagentStart / SubagentStop / PostToolUse`（工具前、子代理启动、子代理结束、工具后）钩子完成派发替换、身份绑定和净化输出替换；更早版本只支持 MCP 工具输出替换，因此 Hermes 会在代理启动前拒绝并提示升级。`Codex 0.145`（代码代理 0.145 版）使用合法任务名的持久映射和紧凑派发消息，由 `default`（默认代理类型）执行；父端 `multi_agent_v2`（多代理协议第二版）返回的任务名和昵称只确认启动，不提供代理编号。子事件再用代理编号、子会话和默认类型绑定唯一预约；存在未绑定的同类型预约时会拒绝下一次启动。Codex 只持久化结构化结果并附加读取提示，不宣称能替换宿主工具输出，也不宣称完全硬隔离。
 
 ## 用户入口
 
@@ -95,7 +95,7 @@ trust_level = "trusted"
 
 | 平台 | 主会话上下文 | 子代理与上下文 | `PreToolUse / Stop`（门禁） | 启用条件与限制 |
 | --- | --- | --- | --- | --- |
-| `Claude Code`（Claude 代码工具） | `SessionStart + UserPromptSubmit`（会话开始和用户提交） | 正式 Hermes Agent 只传 `job_id`（工作编号），钩子替换提示并净化结果 | 完整 | 需平台读取项目设置；异步 Hermes Agent 被拒绝；环境开关可关闭 |
+| `Claude Code 2.1.121+`（Claude 代码工具 2.1.121 及以上版本） | `SessionStart + UserPromptSubmit`（会话开始和用户提交） | 正式 Hermes Agent 只传 `job_id`（工作编号），钩子替换提示并净化结果 | 完整 | 需平台读取项目设置；旧版拒绝启动；异步 Hermes Agent 被拒绝；环境开关可关闭 |
 | `Cursor`（Cursor 编辑器） | `sessionStart`（会话开始）注入 capsule 和命令行上下文 | 支持；`Task / Subagent`（子代理工具）前推送 | 无 | 没有每轮 capsule；只有平台实际触发 `.cursor/hooks.json`（Cursor 钩子）时才注入 |
 | `OpenCode`（开放代码工具） | `chat.message`（会话消息）注入会话摘要、每轮状态和 capsule | 支持；代理按派发首行自行读取 | 无 | 依赖 OpenCode 插件被实际加载；会话检索功能仍未实现 |
 | `Codex`（代码代理） | `UserPromptSubmit`（用户提交），无会话开始注入 | 使用紧凑派发与结果文件，直接在当前工作区执行 | 写入、登记命令和结束条件 | 钩子需用户级开关、项目信任和 `/hooks`（钩子审阅）；派发输入仍为协议约束 |

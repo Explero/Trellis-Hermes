@@ -18,6 +18,7 @@ from common.lifecycle import reconcile_task_lifecycle
 from common.dispatch import (
     DispatchError,
     accept_result_text,
+    canonical_codex_spawn_input,
     create_dispatch,
     dispatch_path,
     list_dispatches,
@@ -200,7 +201,21 @@ def main(argv: list[str] | None = None) -> int:
                 platform=args.platform,
                 hook_active=False,
             )
-            _print({"job_id": args.job_id, "status": "advisory", "prompt": dispatch["body"]})
+            launch = (
+                canonical_codex_spawn_input(dispatch)
+                if args.platform == "codex"
+                else {
+                    "subagent_type": f"hermes-{dispatch['role']}",
+                    "job_id": args.job_id,
+                }
+            )
+            _print({
+                "job_id": args.job_id,
+                "status": "advisory",
+                "platform": args.platform,
+                "prompt": dispatch["body"],
+                "launch": launch,
+            })
             return 0
         if args.command == "apply":
             result = accept_result_text(task_dir, task, root, args.job_id, _result_text(args))

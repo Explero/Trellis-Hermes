@@ -81,6 +81,7 @@ const HERMES_PYTHON_TEMPLATE_FILES = [
   "packages/cli/src/templates/trellis/scripts/common/dispatch.py",
   "packages/cli/src/templates/trellis/scripts/common/firewall.py",
   "packages/cli/src/templates/shared-hooks/hermes-runtime-guard.py",
+  "packages/cli/src/templates/shared-hooks/inject-subagent-context.py",
   "packages/cli/src/templates/shared-hooks/inject-workflow-state.py",
 ];
 const PACKED_CLI_REQUIRED_FILES = [
@@ -88,6 +89,7 @@ const PACKED_CLI_REQUIRED_FILES = [
   "package/LICENSE",
   "package/COPYRIGHT",
   "package/dist/templates/trellis/hermes/config.yaml",
+  "package/dist/templates/hermes-runtime-compatibility.json",
   "package/dist/templates/trellis/hermes/HERMES_MAIN_AGENT_BOOT_GUARD.md",
   "package/dist/templates/trellis/hermes/state_machine.yaml",
   "package/dist/templates/trellis/scripts/hermes/experiment.py",
@@ -97,7 +99,9 @@ const PACKED_CLI_REQUIRED_FILES = [
   "package/dist/templates/trellis/scripts/common/dispatch.py",
   "package/dist/templates/trellis/hermes/schemas/result-envelope.schema.json",
   "package/dist/templates/shared-hooks/hermes-runtime-guard.py",
+  "package/dist/templates/shared-hooks/inject-subagent-context.py",
   "package/dist/templates/shared-hooks/inject-workflow-state.py",
+  "package/dist/templates/codex/hooks.json",
   "package/dist/templates/common/commands/status.md",
   "package/dist/templates/common/commands/handoff.md",
 ];

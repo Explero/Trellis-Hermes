@@ -152,7 +152,7 @@ describe("codex hooks config", () => {
     }
   });
 
-  it("registers Hermes runtime guard for PreToolUse write tools", () => {
+  it("registers Hermes runtime guard for Agent launch, reads, and writes", () => {
     const config = JSON.parse(getHooksConfig()) as {
       hooks: {
         PreToolUse?: {
@@ -169,8 +169,18 @@ describe("codex hooks config", () => {
     );
 
     expect(entry).toBeDefined();
-    expect(entry?.matcher).toBe("Edit|Write|MultiEdit|Bash|apply_patch");
+    expect(entry?.matcher).toContain("spawn_agent");
+    expect(entry?.matcher).toContain("exec_command");
+    expect(entry?.matcher).toContain("Read");
+    expect(entry?.matcher).toContain("apply_patch");
     expect(entry?.hooks[0].timeout).toBeGreaterThanOrEqual(15);
+  });
+
+  it("matches Codex 0.145 default subagent lifecycle events", () => {
+    const config = JSON.parse(getHooksConfig()) as {
+      hooks: { SubagentStart?: { matcher?: string }[] };
+    };
+    expect(config.hooks.SubagentStart?.[0]?.matcher?.split("|")).toContain("default");
   });
 });
 

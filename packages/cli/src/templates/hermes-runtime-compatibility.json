@@ -1,0 +1,28 @@
+{
+  "schema": "hermes-runtime-compatibility/v1",
+  "groups": {
+    "shared": [
+      { "path": ".trellis/scripts/closure.py", "template": "packages/cli/src/templates/trellis/scripts/closure.py" },
+      { "path": ".trellis/scripts/task.py", "template": "packages/cli/src/templates/trellis/scripts/task.py" },
+      { "path": ".trellis/scripts/common/closure.py", "template": "packages/cli/src/templates/trellis/scripts/common/closure.py" },
+      { "path": ".trellis/scripts/common/dispatch.py", "template": "packages/cli/src/templates/trellis/scripts/common/dispatch.py" },
+      { "path": ".trellis/scripts/common/firewall.py", "template": "packages/cli/src/templates/trellis/scripts/common/firewall.py" },
+      { "path": ".trellis/scripts/common/io.py", "template": "packages/cli/src/templates/trellis/scripts/common/io.py" },
+      { "path": ".trellis/scripts/common/lifecycle.py", "template": "packages/cli/src/templates/trellis/scripts/common/lifecycle.py" },
+      { "path": ".trellis/scripts/common/roles.py", "template": "packages/cli/src/templates/trellis/scripts/common/roles.py" },
+      { "path": ".trellis/scripts/hermes/dispatch.py", "template": "packages/cli/src/templates/trellis/scripts/hermes/dispatch.py" },
+      { "path": ".trellis/scripts/hermes/experiment.py", "template": "packages/cli/src/templates/trellis/scripts/hermes/experiment.py" },
+      { "path": ".trellis/scripts/hermes/runtime.py", "template": "packages/cli/src/templates/trellis/scripts/hermes/runtime.py" },
+      { "path": ".trellis/scripts/hermes/validate.py", "template": "packages/cli/src/templates/trellis/scripts/hermes/validate.py" }
+    ],
+    "claude-code": [
+      { "path": ".claude/settings.json", "template": "packages/cli/src/templates/claude/settings.json" },
+      { "path": ".claude/hooks/hermes-runtime-guard.py", "template": "packages/cli/src/templates/shared-hooks/hermes-runtime-guard.py" },
+      { "path": ".claude/hooks/inject-subagent-context.py", "template": "packages/cli/src/templates/shared-hooks/inject-subagent-context.py" }
+    ],
+    "codex": [
+      { "path": ".codex/hooks.json", "template": "packages/cli/src/templates/codex/hooks.json" },
+      { "path": ".codex/hooks/hermes-runtime-guard.py", "template": "packages/cli/src/templates/shared-hooks/hermes-runtime-guard.py" }
+    ]
+  }
+}

@@ -46,6 +46,8 @@ import {
 const MANAGED_FILE = `${PATHS.SCRIPTS}/get_context.py`;
 const CLAUDE_IMPLEMENT_AGENT = ".claude/agents/trellis-implement.md";
 const CLAUDE_SUBAGENT_HOOK = ".claude/hooks/inject-subagent-context.py";
+const CLAUDE_RUNTIME_HOOK = ".claude/hooks/hermes-runtime-guard.py";
+const CLAUDE_SETTINGS = ".claude/settings.json";
 
 /** Remove a key from a hash object (avoids eslint no-dynamic-delete) */
 function removeHashEntry(
@@ -671,6 +673,84 @@ describe("update() integration", () => {
     expect(fs.readFileSync(newFile, "utf-8")).toBe(templateContent);
   });
 
+  it.each(
+    [
+      ".codex/hooks.json",
+      ".trellis/scripts/closure.py",
+      ".trellis/scripts/task.py",
+      ".trellis/scripts/hermes/experiment.py",
+    ].flatMap((relativePath) => [
+      { relativePath, label: "skip", options: { skipAll: true }, createsCopy: false },
+      { relativePath, label: "copy", options: { createNew: true }, createsCopy: true },
+    ]),
+  )("keeps a partial Codex runtime $relativePath $label visibly incomplete", async ({
+    relativePath,
+    options,
+    createsCopy,
+  }) => {
+    await init({ yes: true, force: true, codex: true });
+    const targetPath = projectFile(relativePath);
+    const installed = fs.readFileSync(targetPath, "utf-8");
+    const customized = relativePath.endsWith(".json")
+      ? JSON.stringify(
+        { ...(JSON.parse(installed) as object), user_customization: true },
+        null,
+        2,
+      )
+      : `${installed}\n# user customization\n`;
+    fs.writeFileSync(targetPath, customized, "utf-8");
+    fs.writeFileSync(versionFilePath(), "0.0.1", "utf-8");
+    vi.mocked(console.log).mockClear();
+
+    await update(options);
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).toBe("0.0.1");
+    expect(fs.existsSync(`${targetPath}.new`)).toBe(createsCopy);
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).toContain("Update incomplete");
+    expect(output).toContain("incompatible template versions");
+    expect(output).toContain("restart Codex");
+    expect(output).toContain("/hooks");
+    expect(readHashesV2(hashFilePath())[relativePath]).not.toBe(
+      computeHash(customized),
+    );
+  });
+
+  it.each(
+    [CLAUDE_SUBAGENT_HOOK, CLAUDE_RUNTIME_HOOK, CLAUDE_SETTINGS].flatMap(
+      (relativePath) => [
+        { relativePath, label: "skip", options: { skipAll: true }, createsCopy: false },
+        { relativePath, label: "copy", options: { createNew: true }, createsCopy: true },
+      ],
+    ),
+  )("keeps a partial Claude runtime $relativePath $label visibly incomplete", async ({
+    relativePath,
+    options,
+    createsCopy,
+  }) => {
+    await init({ yes: true, force: true, claude: true });
+    const targetPath = projectFile(relativePath);
+    const installed = fs.readFileSync(targetPath, "utf-8");
+    const customized = relativePath.endsWith(".json")
+      ? JSON.stringify({ ...(JSON.parse(installed) as object), user_customization: true }, null, 2)
+      : `${installed}\n# user customization\n`;
+    fs.writeFileSync(targetPath, customized, "utf-8");
+    fs.writeFileSync(versionFilePath(), "0.0.1", "utf-8");
+    vi.mocked(console.log).mockClear();
+
+    await update(options);
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).toBe("0.0.1");
+    expect(fs.existsSync(`${targetPath}.new`)).toBe(createsCopy);
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).toContain("Update incomplete");
+    expect(output).toContain("incompatible template versions");
+    expect(output).toContain("Restart Claude Code");
+    expect(readHashesV2(hashFilePath())[relativePath]).not.toBe(
+      computeHash(customized),
+    );
+  });
+
   it("#8 updates version file after successful update", async () => {
     await setupProject();
 
@@ -949,6 +1029,83 @@ describe("update() integration", () => {
 
     // File should NOT be overwritten (it's in skip list)
     expect(fs.readFileSync(targetPath, "utf-8")).toBe("# modified by user\n");
+  });
+
+  it("does not treat a current user-customized compatibility file as template lag", async () => {
+    await init({ yes: true, force: true, claude: true });
+    const configPath = projectFile(`${DIR_NAMES.WORKFLOW}/config.yaml`);
+    fs.appendFileSync(
+      configPath,
+      `\nupdate:\n  skip:\n    - ${CLAUDE_SETTINGS}\n`,
+    );
+    const settingsPath = projectFile(CLAUDE_SETTINGS);
+    const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as object;
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ ...settings, user_customization: true }, null, 2),
+    );
+    fs.writeFileSync(versionFilePath(), "0.0.1", "utf-8");
+    vi.mocked(console.log).mockClear();
+
+    await update({ force: true });
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).not.toBe("0.0.1");
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).not.toContain("Update incomplete");
+  });
+
+  it("does not treat a preserved Claude statusLine as template lag", async () => {
+    await init({ yes: true, force: true, claude: true });
+    const configPath = projectFile(`${DIR_NAMES.WORKFLOW}/config.yaml`);
+    fs.appendFileSync(
+      configPath,
+      `\nupdate:\n  skip:\n    - ${CLAUDE_SETTINGS}\n`,
+    );
+    const settingsPath = projectFile(CLAUDE_SETTINGS);
+    const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as object;
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        { ...settings, statusLine: { type: "command", command: "local-status" } },
+        null,
+        2,
+      ),
+    );
+    fs.writeFileSync(versionFilePath(), "0.0.1", "utf-8");
+    vi.mocked(console.log).mockClear();
+
+    await update({ force: true });
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).not.toBe("0.0.1");
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).not.toContain("Update incomplete");
+  });
+
+  it("marks an update incomplete when update.skip hides an outdated compatibility baseline", async () => {
+    await init({ yes: true, force: true, claude: true });
+    const configPath = projectFile(`${DIR_NAMES.WORKFLOW}/config.yaml`);
+    fs.appendFileSync(
+      configPath,
+      `\nupdate:\n  skip:\n    - ${CLAUDE_SETTINGS}\n`,
+    );
+    const settingsPath = projectFile(CLAUDE_SETTINGS);
+    const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as object;
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ ...settings, user_customization: true }, null, 2),
+    );
+    const hashes = readHashesV2(hashFilePath());
+    hashes[CLAUDE_SETTINGS] = computeHash("older accepted template baseline\n");
+    writeHashesV2(hashFilePath(), hashes);
+    fs.writeFileSync(versionFilePath(), "0.0.1", "utf-8");
+    vi.mocked(console.log).mockClear();
+
+    await update({ force: true });
+
+    expect(fs.readFileSync(versionFilePath(), "utf-8")).toBe("0.0.1");
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).toContain("Update incomplete");
+    expect(output).toContain(CLAUDE_SETTINGS);
   });
 
   it("#17 config.yaml update.skip with directory path skips all files under it", async () => {

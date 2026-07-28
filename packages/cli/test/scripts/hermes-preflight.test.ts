@@ -4,10 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  checkClaudeAgentOutputContract,
   checkHermesRequiredFiles,
   checkHookMatcherIncludes,
   checkLocalRunnerConfiguration,
   checkNoPythonCaches,
+  checkReleaseIntegrityConstraint,
+  checkRuntimeCompatibilityManifest,
 } from "../../scripts/hermes-preflight.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "../../../../");
@@ -57,6 +60,47 @@ describe("hermes-preflight checks", () => {
     });
   });
 
+  it("requires the fix and release integrity project constraint", () => {
+    withTempRoot((root) => {
+      writeFile(
+        root,
+        "packages/cli/src/templates/trellis/project/CONSTRAINTS.md",
+        "# Project Constraints\n",
+      );
+
+      const missing = checkReleaseIntegrityConstraint(root);
+      expect(missing.ok).toBe(false);
+      expect(missing.messages.join("\n")).toContain("root-cause coverage");
+
+      writeFile(
+        root,
+        "packages/cli/src/templates/trellis/project/CONSTRAINTS.md",
+        [
+          "## Fix And Release Integrity",
+          "root-cause coverage",
+          "full interaction surface",
+          "independent release review",
+          "`Tests passed`, `review passed`, and `release ready`",
+          "## Public User Journey Integrity",
+          "must not derive hidden job names",
+          "built or packed artifact",
+          "## Test Oracle Independence",
+          "four verification layers",
+          "## Compatibility Receipt Semantics",
+          "User customization is not template lag",
+          "## Review Convergence",
+          "A hook-output claim is valid only when the authoritative host documents the field",
+        ].join("\n"),
+      );
+      expect(checkReleaseIntegrityConstraint(root).ok).toBe(true);
+    });
+  });
+
+  it("validates the shared Hermes runtime compatibility manifest", () => {
+    const result = checkRuntimeCompatibilityManifest(repoRoot);
+    expect(result.ok, result.messages.join("\n")).toBe(true);
+  });
+
   it("reports missing MultiEdit and Bash hook matchers", () => {
     withTempRoot((root) => {
       writeFile(
@@ -71,6 +115,11 @@ describe("hermes-preflight checks", () => {
       expect(result.messages.join("\n")).toContain("MultiEdit");
       expect(result.messages.join("\n")).toContain("Bash");
     });
+  });
+
+  it("locks Claude Agent output replacement to the supported host contract", () => {
+    const result = checkClaudeAgentOutputContract(repoRoot);
+    expect(result.ok, result.messages.join("\n")).toBe(true);
   });
 
   it("checks direct local runner templates", () => {

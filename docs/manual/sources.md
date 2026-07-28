@@ -28,6 +28,12 @@
 - **S12**：`packages/cli/test/`（命令与模板测试）、`packages/core/test/`（核心测试）和[科研预检脚本](https://github.com/Explero/research-trellis/blob/main/packages/cli/scripts/hermes-preflight.js)。
 - **S13**：[上游官方中文手册](https://docs.trytrellis.app/zh)：参考“概览、安装、首个任务、工作原理、日常使用、高级内容、附录”的教学顺序；访问日期为 2026-07-14。本手册不是该网站的官方翻译或镜像，科研功能仍以 S1 至 S12 为准。
 - **S14**：`packages/cli/src/templates/trellis/scripts/closure.py`（收口命令）、`common/closure.py`（收口状态与审计）、共享 hook（上下文钩子）、`packages/core/src/task/schema.ts`（任务结构）以及对应集成测试。
+- **S15**：[OpenAI 评测最佳实践](https://developers.openai.com/api/docs/guides/evaluation-best-practices)：建议每次变更持续运行评测；访问日期为 2026-07-28。
+- **S16**：[OpenAI 部署检查清单](https://developers.openai.com/api/docs/guides/deployment-checklist)：要求分别验证程序输出和最终助手消息；访问日期为 2026-07-28。
+- **S17**：[Anthropic 代理工具设计](https://www.anthropic.com/engineering/writing-tools-for-agents)：强调不要用过度简化的测试环境替代真实使用路径；访问日期为 2026-07-28。
+- **S18**：[Google SRE 金丝雀发布](https://sre.google/workbook/canarying-releases/)和[可靠发布](https://sre.google/sre-book/reliable-product-launches/)：用小范围真实验证控制发布风险，并要求新增检查项有明确依据；访问日期为 2026-07-28。
+- **S19**：[Pact 消费者契约测试](https://docs.pact.io/consumer)：契约测试应运行真实消费者代码，只锁定消费者实际依赖的公开交互；访问日期为 2026-07-28。
+- **S20**：[Claude Code 钩子参考](https://code.claude.com/docs/en/hooks)、[Claude Code 环境变量参考](https://code.claude.com/docs/en/env-vars)、[2026 年第 18 周更新](https://code.claude.com/docs/en/whats-new/2026-w18)和[官方 2.1.121 软件包](https://www.npmjs.com/package/@anthropic-ai/claude-code/v/2.1.121)：`PostToolUse`（工具后钩子）的 `updatedToolOutput`（更新后的工具输出）可替换普通工具输出；该能力从 `Claude Code 2.1.121`（Claude 代码工具 2.1.121 版）开始提供，旧版的 `updatedMCPToolOutput`（更新后的 MCP 工具输出）只适用于 MCP 工具。官网同时说明，内置工具的替换值必须匹配原工具输出结构，否则宿主会忽略替换并继续使用原始输出；官方环境变量清单没有提供可信的宿主版本变量。访问日期为 2026-07-28。
 
 ## 预期结果
 

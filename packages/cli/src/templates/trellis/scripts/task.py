@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 
@@ -79,7 +80,7 @@ def _task_ref_for_hermes(task_dir, repo_root) -> str:
     return task_dir.name
 
 
-def _run_hermes_experiment(repo_root, command: str, task_dir):
+def _run_hermes_experiment(repo_root, command: str, task_dir, *extra_args: str):
     script = _hermes_experiment_script(repo_root)
     if script is None:
         return None
@@ -91,6 +92,7 @@ def _run_hermes_experiment(repo_root, command: str, task_dir):
             command,
             "--task",
             _task_ref_for_hermes(task_dir, repo_root),
+            *extra_args,
         ],
         cwd=repo_root,
         capture_output=True,
@@ -145,21 +147,31 @@ def _initialize_hermes_experiment(repo_root, task_dir) -> None:
     _print_hermes_process_output(result)
 
 
-def _validate_hermes_experiment(repo_root, task_dir) -> bool:
+def _validate_hermes_experiment(repo_root, task_dir) -> tuple[bool, bool]:
     _initialize_hermes_experiment(repo_root, task_dir)
-    result = _run_hermes_experiment(repo_root, "validate", task_dir)
+    result = _run_hermes_experiment(repo_root, "validate", task_dir, "--selection", "--json")
     if result is None:
-        return True
+        return True, False
 
     if result.returncode == 0:
-        return True
+        try:
+            payload = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if not isinstance(payload, dict) or payload.get("status") != "valid":
+            print(
+                colored("Error: Hermes experiment returned an invalid validation response.", Colors.RED),
+                file=sys.stderr,
+            )
+            return False, False
+        return True, payload.get("planning_only") is True
 
     print(
         colored("Error: Hermes experiment validation failed; task start aborted.", Colors.RED),
         file=sys.stderr,
     )
     _print_hermes_process_output(result)
-    return False
+    return False, False
 
 
 def _reconcile_hermes_lifecycle(repo_root, task_dir, reason: str):
@@ -215,7 +227,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         print("Hint: Use task name (e.g., 'my-task') or full path (e.g., '.trellis/tasks/01-31-my-task')")
         return 1
 
-    if not _validate_hermes_experiment(repo_root, full_path):
+    experiment_valid, experiment_planning_only = _validate_hermes_experiment(repo_root, full_path)
+    if not experiment_valid:
         return 1
 
     # Convert to relative path for storage
@@ -227,6 +240,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     task_json_path = full_path / FILE_TASK_JSON
     task_data = _reconcile_hermes_lifecycle(repo_root, full_path, "task.py start")
     closure_package_id = None
+    closure_planning_notice = False
 
     if isinstance(task_data, dict):
         from common.closure import is_closure_task, next_ready_package_id, validate_closure
@@ -236,13 +250,13 @@ def cmd_start(args: argparse.Namespace) -> int:
             if phase == "planning":
                 errors, _ = validate_closure(task_data, full_path)
                 detail = "; ".join(errors[:3]) if errors else "plan has not been validated"
+                closure_planning_notice = True
                 print(colored(
-                    f"Error: Closure task is not ready: {detail}",
-                    Colors.RED,
+                    f"Warning: Closure task restored for planning: {detail}",
+                    Colors.YELLOW,
                 ))
-                print("Run closure.py validate before task.py start.")
-                return 1
-            if phase == "ready":
+                print("Complete closure.py plan/validate before formal execution.")
+            if phase == "ready" and not experiment_planning_only:
                 closure_package_id = next_ready_package_id(task_data)
                 if closure_package_id is None:
                     print(colored(
@@ -276,7 +290,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             from common.closure import actor_name, is_closure_task, start_package
 
             if is_closure_task(task_data):
-                if task_data.get("hermes_phase") == "ready":
+                if task_data.get("hermes_phase") == "ready" and not experiment_planning_only:
                     try:
                         package = start_package(
                             full_path,
@@ -302,6 +316,16 @@ def cmd_start(args: argparse.Namespace) -> int:
 
         print()
         print(colored("The hook will now inject context from this task's jsonl files.", Colors.BLUE))
+        if closure_planning_notice:
+            print(colored(
+                "Formal execution remains gated until the closure plan and data preflight are valid.",
+                Colors.YELLOW,
+            ))
+        if experiment_planning_only:
+            print(colored(
+                "The task is selected for planning and migration only; no work package was started.",
+                Colors.YELLOW,
+            ))
 
         run_task_hooks("after_start", task_json_path, repo_root)
         return 0

@@ -21,11 +21,13 @@ const YELLOW = "\x1b[33m";
 const RESET = "\x1b[0m";
 
 const REQUIRED_FILES = [
+  "packages/cli/src/templates/hermes-runtime-compatibility.json",
   "packages/cli/src/templates/trellis/hermes/config.yaml",
   "packages/cli/src/templates/trellis/hermes/HERMES_MAIN_AGENT_BOOT_GUARD.md",
   "packages/cli/src/templates/trellis/hermes/experiments/experiment.yaml",
   "packages/cli/src/templates/trellis/hermes/metrics/metrics_schema.yaml",
   "packages/cli/src/templates/trellis/hermes/reports/report.md",
+  "packages/cli/src/templates/trellis/project/CONSTRAINTS.md",
   "packages/cli/src/templates/trellis/hermes/roles/base.md",
   "packages/cli/src/templates/trellis/hermes/roles/planner.md",
   "packages/cli/src/templates/trellis/hermes/roles/researcher.md",
@@ -47,6 +49,9 @@ const REQUIRED_FILES = [
   "packages/cli/src/templates/shared-hooks/hermes-runtime-guard.py",
 ];
 
+const HERMES_COMPATIBILITY_MANIFEST =
+  "packages/cli/src/templates/hermes-runtime-compatibility.json";
+
 const TEMPLATE_TEST_ARGS = [
   "exec",
   "vitest",
@@ -57,6 +62,7 @@ const TEMPLATE_TEST_ARGS = [
   "test/templates/codex.test.ts",
   "test/templates/shared-hooks.test.ts",
   "test/scripts/agent-context-firewall.integration.test.ts",
+  "test/commands/packed-public-user-journey.integration.test.ts",
   "test/scripts/closure.integration.test.ts",
 ];
 
@@ -126,6 +132,84 @@ export function checkNoPythonCaches(repoRoot = DEFAULT_REPO_ROOT) {
   );
 }
 
+export function checkReleaseIntegrityConstraint(repoRoot = DEFAULT_REPO_ROOT) {
+  const constraintPath = path.join(
+    repoRoot,
+    "packages/cli/src/templates/trellis/project/CONSTRAINTS.md",
+  );
+  if (!fs.existsSync(constraintPath)) {
+    return result("Fix and release integrity constraint", false, [
+      "missing project/CONSTRAINTS.md",
+    ]);
+  }
+  const content = fs.readFileSync(constraintPath, "utf-8");
+  const required = [
+    "## Fix And Release Integrity",
+    "root-cause coverage",
+    "full interaction surface",
+    "independent release review",
+    "`Tests passed`, `review passed`, and `release ready`",
+    "## Public User Journey Integrity",
+    "must not derive hidden job names",
+    "built or packed artifact",
+    "## Test Oracle Independence",
+    "four verification layers",
+    "## Compatibility Receipt Semantics",
+    "User customization is not template lag",
+    "## Review Convergence",
+    "A hook-output claim is valid only when the authoritative host documents the field",
+  ];
+  const missing = required.filter((marker) => !content.includes(marker));
+  return result(
+    "Fix and release integrity constraint",
+    missing.length === 0,
+    missing.map((marker) => `missing constraint marker: ${marker}`),
+  );
+}
+
+export function checkRuntimeCompatibilityManifest(repoRoot = DEFAULT_REPO_ROOT) {
+  const manifestPath = path.join(repoRoot, HERMES_COMPATIBILITY_MANIFEST);
+  if (!fs.existsSync(manifestPath)) {
+    return result("Hermes runtime compatibility manifest", false, [
+      `missing compatibility manifest: ${HERMES_COMPATIBILITY_MANIFEST}`,
+    ]);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  } catch {
+    return result("Hermes runtime compatibility manifest", false, [
+      "compatibility manifest is not valid JSON",
+    ]);
+  }
+  const messages = [];
+  if (manifest.schema !== "hermes-runtime-compatibility/v1") {
+    messages.push("compatibility manifest schema is invalid");
+  }
+  for (const group of ["shared", "claude-code", "codex"]) {
+    const entries = manifest.groups?.[group];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      messages.push(`compatibility group ${group} is empty`);
+      continue;
+    }
+    for (const entry of entries) {
+      if (
+        typeof entry?.path !== "string" ||
+        typeof entry?.template !== "string"
+      ) {
+        messages.push(`compatibility group ${group} has an invalid entry`);
+      } else if (!fs.existsSync(path.join(repoRoot, entry.template))) {
+        messages.push(`missing compatibility template: ${entry.template}`);
+      }
+    }
+  }
+  return result(
+    "Hermes runtime compatibility manifest",
+    messages.length === 0,
+    messages,
+  );
+}
+
 export function checkHookMatcherIncludes(repoRoot = DEFAULT_REPO_ROOT) {
   const hookPath = path.join(
     repoRoot,
@@ -147,6 +231,56 @@ export function checkHookMatcherIncludes(repoRoot = DEFAULT_REPO_ROOT) {
     messages.push("Bash execution role boundary is missing");
   }
   return result("Hermes hook matcher", messages.length === 0, messages);
+}
+
+export function checkClaudeAgentOutputContract(repoRoot = DEFAULT_REPO_ROOT) {
+  const files = {
+    capability: path.join(
+      repoRoot,
+      "packages/cli/src/templates/trellis/scripts/common/firewall.py",
+    ),
+    inputGate: path.join(
+      repoRoot,
+      "packages/cli/src/templates/shared-hooks/inject-subagent-context.py",
+    ),
+    outputGate: path.join(
+      repoRoot,
+      "packages/cli/src/templates/shared-hooks/hermes-runtime-guard.py",
+    ),
+    manual: path.join(repoRoot, "docs/manual/13-workers-and-gates.md"),
+  };
+  const messages = [];
+  for (const [label, filePath] of Object.entries(files)) {
+    if (!fs.existsSync(filePath)) {
+      messages.push(`missing Claude output-contract ${label}: ${rel(repoRoot, filePath)}`);
+    }
+  }
+  if (messages.length > 0) {
+    return result("Claude Agent output replacement contract", false, messages);
+  }
+  const capability = fs.readFileSync(files.capability, "utf-8");
+  const inputGate = fs.readFileSync(files.inputGate, "utf-8");
+  const outputGate = fs.readFileSync(files.outputGate, "utf-8");
+  const manual = fs.readFileSync(files.manual, "utf-8");
+  const required = [
+    [capability, 'CLAUDE_AGENT_OUTPUT_REPLACEMENT_MIN_VERSION = "2.1.121"', "minimum version"],
+    [capability, '["claude", "--version"]', "executable version probe"],
+    [inputGate, "claude_host_unsupported", "old-host launch rejection"],
+    [outputGate, '"updatedToolOutput": replacement', "official PostToolUse field"],
+    [outputGate, 'replacement["prompt"]', "sanitized Agent prompt field"],
+    [outputGate, '"resolvedModel"', "required Agent model field"],
+    [manual, "Claude Code 2.1.121+", "documented host requirement"],
+  ];
+  for (const [content, marker, label] of required) {
+    if (!content.includes(marker)) {
+      messages.push(`missing Claude output-contract ${label}: ${marker}`);
+    }
+  }
+  return result(
+    "Claude Agent output replacement contract",
+    messages.length === 0,
+    messages,
+  );
 }
 
 export function checkLocalRunnerConfiguration(repoRoot = DEFAULT_REPO_ROOT) {
@@ -273,8 +407,11 @@ export function runPreflight(options = {}) {
   const quick = Boolean(options.quick);
   const checks = [
     checkHermesRequiredFiles(repoRoot),
+    checkReleaseIntegrityConstraint(repoRoot),
+    checkRuntimeCompatibilityManifest(repoRoot),
     checkNoPythonCaches(repoRoot),
     checkHookMatcherIncludes(repoRoot),
+    checkClaudeAgentOutputContract(repoRoot),
     checkLocalRunnerConfiguration(repoRoot),
   ];
 

@@ -6,7 +6,9 @@ import json
 import os
 import hashlib
 import hmac
+import re
 import secrets
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,42 @@ from .io import write_json_atomic
 
 SUPPORTED_PLATFORMS = {"claude", "codex"}
 FIREWALL_HEARTBEAT_TTL_SECONDS = 15 * 60
+CLAUDE_AGENT_OUTPUT_REPLACEMENT_MIN_VERSION = "2.1.121"
+
+
+def _version_tuple(value: str | None) -> tuple[int, int, int] | None:
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"(?:^|\s)(\d+)\.(\d+)\.(\d+)(?:\s|$)", value.strip())
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def claude_agent_output_replacement_status() -> dict[str, Any]:
+    """Report whether Claude can replace a built-in Agent result."""
+    raw_version = ""
+    try:
+        detected = subprocess.run(
+            ["claude", "--version"],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        detected = None
+    if detected is not None and detected.returncode == 0:
+        raw_version = (detected.stdout or detected.stderr or "").strip()
+    parsed = _version_tuple(raw_version)
+    minimum = _version_tuple(CLAUDE_AGENT_OUTPUT_REPLACEMENT_MIN_VERSION)
+    supported = parsed is not None and minimum is not None and parsed >= minimum
+    return {
+        "supported": supported,
+        "version": ".".join(str(part) for part in parsed) if parsed is not None else None,
+        "minimum_version": CLAUDE_AGENT_OUTPUT_REPLACEMENT_MIN_VERSION,
+        "source": "command" if parsed is not None else None,
+    }
 
 
 def hooks_disabled() -> bool:
@@ -53,6 +91,8 @@ def record_firewall_heartbeat(
         "pid": os.getpid(),
         "nonce": secrets.token_hex(12),
     }
+    if platform == "claude":
+        payload["agent_output_replacement"] = claude_agent_output_replacement_status()
     payload["signature"] = _sign_heartbeat(repo_root, payload)
     identity = hashlib.sha256(
         f"{platform}:{mechanism}:{task_id or '-'}:{job_id or '-'}:{session_id or '-'}".encode()
@@ -118,12 +158,32 @@ def firewall_health(
             for item in active
         }.values()
     ]
+    needs_claude_capability = (
+        required_platform == "claude"
+        or os.environ.get("TRELLIS_PLATFORM", "").casefold() == "claude"
+        or any(item["platform"] == "claude" for item in deduped)
+    )
+    claude_capability = (
+        claude_agent_output_replacement_status()
+        if needs_claude_capability
+        else {
+            "supported": False,
+            "version": None,
+            "minimum_version": CLAUDE_AGENT_OUTPUT_REPLACEMENT_MIN_VERSION,
+            "source": None,
+        }
+    )
+    hard_gate_active = any(
+        item["platform"] != "claude" or claude_capability["supported"]
+        for item in deduped
+    )
     return {
         "hooks_disabled": disabled,
         "active": sorted(deduped, key=lambda item: (item["platform"], item["mechanism"])),
-        "hard_gate": bool(deduped),
+        "hard_gate": hard_gate_active,
         "advisory_signals": {
             "hooks_env": os.environ.get("TRELLIS_HOOKS_ACTIVE") == "1",
+            "claude_agent_output_replacement": claude_capability,
         },
     }
 
@@ -146,9 +206,15 @@ def closure_mode_gate(
         job_id=job_id,
         session_id=session_id,
     )
-    active = health["active"]
-    if active:
+    if health["hard_gate"]:
         return [], []
+    claude_capability = health["advisory_signals"]["claude_agent_output_replacement"]
+    if platform == "claude" and not claude_capability["supported"]:
+        detected = claude_capability.get("version") or "unknown"
+        required = claude_capability["minimum_version"]
+        return [], [
+            f"Claude Code {detected} cannot replace built-in Agent output; update to {required} or newer."
+        ]
     return [], [
         "No active context-firewall hook was detected; use the validated dispatch and Result Envelope protocol."
     ]
